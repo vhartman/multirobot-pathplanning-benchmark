@@ -29,6 +29,7 @@ class BidirectionalRRTstar(BaseRRTstar):
     def __init__(self, env: BaseProblem, config: BaseRRTConfig):
         super().__init__(env=env, config=config)
         self.swap = True
+        self._nl_next_seed_size: Dict[Mode, int] = {}
 
     def sample_state(self, mode: Mode | None = None) -> State | None:
         """Reseed the selected mode's reverse tree or sample an extension state."""
@@ -41,21 +42,30 @@ class BidirectionalRRTstar(BaseRRTstar):
         return super().sample_state(mode)
 
     def update_cost(self, mode: Mode, n: Node, connection: bool = False) -> None:
+        costs_arr = self.operation.costs
         stack = [n]
-        while stack:
-            current_node = stack.pop()
-            if connection:
-                # add node to main tree and delte it from subtree b
-                if mode.__eq__(current_node.state.mode):
-                    if current_node.id in self.trees[mode].get_node_ids_subtree("B"):
-                        self.trees[mode].add_node(current_node)
-                        self.trees[mode].remove_node(current_node, "B")
-
-            children = current_node.children
-            if children:
-                for _, child in enumerate(children):
-                    child.cost = current_node.cost + child.cost_to_parent
-                stack.extend(children)
+        if connection:
+            tree = self.trees[mode]
+            while stack:
+                current_node = stack.pop()
+                if mode == current_node.state.mode and current_node.id in tree.subtree_b:
+                    tree.add_node(current_node)
+                    tree.remove_node(current_node, "B")
+                children = current_node.children
+                if children:
+                    parent_cost = costs_arr[current_node.id]
+                    for child in children:
+                        costs_arr[child.id] = parent_cost + child.cost_to_parent
+                    stack.extend(children)
+        else:
+            while stack:
+                current_node = stack.pop()
+                children = current_node.children
+                if children:
+                    parent_cost = costs_arr[current_node.id]
+                    for child in children:
+                        costs_arr[child.id] = parent_cost + child.cost_to_parent
+                    stack.extend(children)
 
     def add_new_mode(
         self,
@@ -84,7 +94,7 @@ class BidirectionalRRTstar(BaseRRTstar):
                 self.modes = self.mode_validation.remove_invalid_modes(self.modes)
         
         for new_mode in new_modes:
-            if q is not None and self.has_path_constraints and not self._collision_free(q, new_mode):
+            if q is not None and not self._collision_free(q, new_mode):
                 continue
             if new_mode in self.modes:
                 continue
@@ -93,10 +103,25 @@ class BidirectionalRRTstar(BaseRRTstar):
                 continue
         
             self.modes.append(new_mode)
+            self._mode_entry_q[new_mode] = self.env.get_start_pos() if q is None else q
             self.add_tree(new_mode, tree_instance)
 
-            # Initialize transition nodes
-            for _ in range(self.config.transition_nodes):
+            # Initialize transition nodes. On nonlinear modes, seed up to 5
+            # reachable/wall-certified roots up front (entry_q + diverse
+            # same-component perturbations) and top up remaining slots lazily
+            # from explored forward-tree states.
+            is_nl = (
+                self.has_path_constraints
+                and self.constraint_provider.for_mode(new_mode).has_nonlinear
+            )
+            init_seeds = (
+                min(self.config.transition_nodes, 5)
+                if is_nl
+                else self.config.transition_nodes
+            )
+            if is_nl and init_seeds < self.config.transition_nodes:
+                self._nl_next_seed_size[new_mode] = 20
+            for _ in range(init_seeds):
                 node = self._add_transition_seed(new_mode)
                 if node is None:
                     if new_mode in self.modes and not self.transition_node_ids.get(new_mode):
@@ -206,26 +231,20 @@ class BidirectionalRRTstar(BaseRRTstar):
             return
         n_nearest_b, dist, _, _ = self.nearest(mode, n_new.state.q, "B")
 
+        edge_checked = False
         if (
             self.config.birrtstar_version == 1
             or self.config.birrtstar_version == 2
             and self.trees[mode].connected
         ):  # Based on paper Bi-RRT* by B. Wang
-            # TODO only check dist of active robots to connect (cost can be extremly high)? or the smartest way to just connect when possible?
-            # relevant_dists = []
-            # for r_idx, r in enumerate(self.env.robots):
-            #     if r in constrained_robots:
-            #         relevant_dists.append(dists[0][r_idx].item())
-            # if np.max(relevant_dists) > self.step_size:
-            #     return
-
-            if dist > self.max_connection_radius:
+            if dist > self.connection_radius(mode):
                 return
 
             if not self._check_edge_cf(
                 n_new.state.q, n_nearest_b.state.q, mode
-            ):  # ORder rigth? TODO
+            ):
                 return
+            edge_checked = True
 
         elif (
             self.config.birrtstar_version == 2 and not self.trees[mode].connected
@@ -239,7 +258,7 @@ class BidirectionalRRTstar(BaseRRTstar):
             # switch such that subtree is beginning from start and subtree_b from goal
             self.trees[mode].swap()
             self.swap = False
-            if not self._check_edge_cf(
+            if not edge_checked and not self._check_edge_cf(
                 n_nearest_b.state.q, n_new.state.q, mode
             ):
                 return
@@ -247,7 +266,7 @@ class BidirectionalRRTstar(BaseRRTstar):
             self.update_tree(mode, n_new, n_nearest_b, cost[0])
 
         else:
-            if not self._check_edge_cf(
+            if not edge_checked and not self._check_edge_cf(
                 n_new.state.q, n_nearest_b.state.q, mode
             ):
                 return
@@ -300,7 +319,7 @@ class BidirectionalRRTstar(BaseRRTstar):
             
             if self.has_path_constraints and self.constraint_provider.for_mode(mode).has_nonlinear:
                 remaining = batch_config_dist(state_new.q, [q], metric="max_euclidean")[0]
-                if remaining >= dist:
+                if remaining >= dist or np.isclose(remaining, dist, rtol=1e-8, atol=1e-10):
                     return None
 
             if self._check_config_cf(
@@ -434,48 +453,114 @@ class BidirectionalRRTstar(BaseRRTstar):
             n_nearest, dist, set_dists, n_nearest_idx = self.nearest(
                 active_mode, q_rand
             )
-            state_new = self.steer(active_mode, n_nearest, q_rand, dist)
-            # q_rand == n_nearest
-            if not state_new:
-                continue
-
-            # if active_mode.task_ids == [26, 19, 23, 19]:
-            #     self.env.C.view(True)
-
-            if self._check_config_cf(
-                state_new.q, active_mode
-            ) and self._check_edge_cf(
-                n_nearest.state.q, state_new.q, active_mode
-            ):
-                # print('feasible')
-                n_new = Node(state_new, self.operation)
-                if np.equal(n_new.state.q.state(), q_rand.state()).all():
-                    N_near_batch, n_near_costs, node_indices = self.near(
-                        active_mode, n_new, n_nearest_idx, set_dists
-                    )
-                else:
-                    N_near_batch, n_near_costs, node_indices = self.near(
-                        active_mode, n_new, n_nearest_idx
-                    )
-
-                batch_cost = self.env.cost.batch_edge_cost(n_new.state.q, N_near_batch)
-                parent, edge_cost = self.find_parent(
-                    active_mode,
-                    node_indices,
-                    n_new,
-                    n_nearest,
-                    batch_cost,
-                    n_near_costs,
+            is_nl_mode = (
+                self.has_path_constraints
+                and self.constraint_provider.for_mode(active_mode).has_nonlinear
+            )
+            is_informed_trans = (
+                self.config.extend_informed_transitions
+                and self.operation.init_sol
+                and (
+                    self.env.is_transition(q_rand, active_mode)
+                    or self.env.done(q_rand, active_mode)
                 )
-                self._set_parent(n_new, parent, edge_cost)
-                self.trees[active_mode].add_node(n_new)
+            )
+            use_multi_extend = (
+                self.config.nl_extend_steps > 1
+                and is_nl_mode
+                and (not self.trees[active_mode].connected or is_informed_trans)
+            )
+            max_steps = self.config.nl_extend_steps if use_multi_extend else 1
+            last_added = None
+            cur_nearest = n_nearest
+            cur_nearest_idx = n_nearest_idx
+            cur_dist = dist
 
-                if self.rewire(
-                    active_mode, node_indices, n_new, batch_cost, n_near_costs
+            for step_idx in range(max_steps):
+                if self._planning_expired():
+                    break
+                direct_trans_checked = False
+                if (
+                    is_informed_trans
+                    and not is_nl_mode
+                    and step_idx == 0
+                    and float(np.asarray(cur_dist).item()) <= self.connection_radius(active_mode)
+                    and not np.array_equal(cur_nearest.state.q.state(), q_rand.state())
+                    and self._check_edge_cf(cur_nearest.state.q, q_rand, active_mode)
                 ):
-                    self.update_cost(active_mode, n_new)
-                self.connect(active_mode, n_new)
-                self.manage_transition(active_mode, n_new)
+                    state_new = State(q_rand, active_mode)
+                    direct_trans_checked = True
+                else:
+                    state_new = self.steer(active_mode, cur_nearest, q_rand, cur_dist)
+                if not state_new:
+                    break
+                if step_idx > 0:
+                    rem = float(batch_config_dist(state_new.q, [q_rand], metric="max_euclidean")[0])
+                    if rem >= float(np.asarray(cur_dist).item()) - 1e-9:
+                        break
+                if not direct_trans_checked and not (
+                    self._check_config_cf(state_new.q, active_mode)
+                    and self._check_edge_cf(cur_nearest.state.q, state_new.q, active_mode)
+                ):
+                    break
+
+                n_new = Node(state_new, self.operation)
+                if self.config.defer_rewiring and not self.operation.init_sol:
+                    edge_cost = self.env.cost.edge_cost(cur_nearest.state.q, n_new.state.q)
+                    self._set_parent(n_new, cur_nearest, edge_cost)
+                    self.trees[active_mode].add_node(n_new)
+                else:
+                    if step_idx == 0 and np.equal(n_new.state.q.state(), q_rand.state()).all():
+                        N_near_batch, n_near_costs, node_indices = self.near(
+                            active_mode, n_new, cur_nearest_idx, set_dists
+                        )
+                    else:
+                        N_near_batch, n_near_costs, node_indices = self.near(
+                            active_mode, n_new, cur_nearest_idx
+                        )
+
+                    batch_cost = self.env.cost.batch_edge_cost(n_new.state.q, N_near_batch)
+                    parent, edge_cost = self.find_parent(
+                        active_mode,
+                        node_indices,
+                        n_new,
+                        cur_nearest,
+                        batch_cost,
+                        n_near_costs,
+                    )
+                    self._set_parent(n_new, parent, edge_cost)
+                    self.trees[active_mode].add_node(n_new)
+
+                    if self.rewire(
+                        active_mode, node_indices, n_new, batch_cost, n_near_costs,
+                        near_batch=N_near_batch,
+                    ):
+                        self.update_cost(active_mode, n_new)
+
+                last_added = n_new
+                if np.equal(n_new.state.q.state(), q_rand.state()).all():
+                    break
+                cur_nearest = n_new
+                cur_nearest_idx = len(self.trees[active_mode].subtree) - 1
+                cur_dist = batch_config_dist(cur_nearest.state.q, [q_rand], metric="max_euclidean")[0]
+
+            if last_added is not None:
+                self.connect(active_mode, last_added)
+                self.manage_transition(active_mode, last_added)
+                if (
+                    active_mode in self.trees
+                    and not self.trees[active_mode].connected
+                    and active_mode in self._nl_next_seed_size
+                    and len(self.transition_node_ids.get(active_mode, ()))
+                    < self.config.transition_nodes
+                ):
+                    tree = self.trees[active_mode]
+                    fwd_size = (
+                        len(tree.subtree) if tree.order == 1 else len(tree.subtree_b)
+                    )
+                    if fwd_size >= self._nl_next_seed_size[active_mode]:
+                        self._nl_next_seed_size[active_mode] = fwd_size + 20
+                        self._add_transition_seed(active_mode)
             # else:
             #     if active_mode.task_ids == [32, 28, 32, 28]:
             #         self.env.C.view(True)

@@ -25,6 +25,7 @@ from multi_robot_multi_goal_planning.problems.core.configuration import (
     Configuration,
     batch_config_dist,
 )
+from multi_robot_multi_goal_planning.problems.core.goals import GoalSet, SingleGoal
 from .sampling_informed import InformedSampling
 from .mode_validation import ModeValidation
 from .baseplanner import BasePlanner
@@ -573,13 +574,14 @@ class BaseRRTConfig:
     informed_proposal_batch_size: int = 10  # bounds/cost screening batch
     informed_affine_sampling: bool = True  # feasible proposals before cost rejection
     informed_cache_setup: bool = True  # reuse geometry, not walk progress
-    informed_reuse_affine_geometry: bool = False
+    informed_reuse_affine_geometry: bool = True
     informed_transitions: bool = True  # informed (not uniform) proposals for unconstrained transitions
     # Share of the informed samples drawn from an interval inside the sample's own mode (transitions: the two
     # modes at the switch), where the informed set's lower bound is exact up to collisions. The rest is drawn
     # from intervals over the whole path. Local samples only refine the route the path takes, the others can
     # find a different one: keep it below 1. 0: the previous behavior.
     informed_local_share: float = 0.8
+    extend_informed_transitions: bool = True  # avoid 1-step steer() truncation of valid informed transition targets
     
     distance_metric: str = "max_euclidean"
     p_goal: float = 0.4
@@ -638,10 +640,19 @@ class BaseRRTConfig:
     steer_step_size: float = 0.0  # zero uses the selected policy
 
     nl_projection: str = "backtracking"  # backtracking or slsqp_bands
-    nl_steer_step_size: float = 0.05  # max per-robot L2 before projection; zero uses steering_policy
+    nl_steer_step_size: float = 0.05  # min per-robot L2 step before projection; zero uses steering_policy
+    nl_max_steer_step_size: float = 0.40  # adaptive nonlinear step ceiling (halves down to nl_steer_step_size); 0 disables
+    nl_extend_steps: int = 4  # pre-connection CBiRRT2 active-tree steps per sample on nonlinear modes
+    nl_connection_radius: float = 0.0  # zero keeps the general connection cap
     nonlinear_sample_attempts: int = 1000
+    nonlinear_seeded_probability: float = 0.35  # fraction of projected tree-state proposals
+    nonlinear_seeded_block: str = "local"  # "local", "coordinate", or "robot"
+    nonlinear_local_sigma: float = 0.4  # std (rad) for local Gaussian perturbation around tree seeds
 
     balanced_trees: bool = False
+    defer_rewiring: bool = True  # skip parent search and rewiring until first solution
+    prune_rewiring: bool = True  # admissible c_best + h(q, mode) branch-and-bound pruning in find_parent/rewire
+    anchor_transition_seeds: str = "auto"  # "auto" (constrained problems) | "always" | "never"
 
 
 class BaseRRTstar(BasePlanner):
@@ -676,15 +687,22 @@ class BaseRRTstar(BasePlanner):
             raise ValueError("edge_check_cache_size must be a nonnegative integer")
         if config.shortcut_allocation not in ("fixed", "marginal"):
             raise ValueError("shortcut_allocation must be 'fixed' or 'marginal'")
+        if config.anchor_transition_seeds not in ("auto", "always", "never"):
+            raise ValueError("anchor_transition_seeds must be 'auto', 'always', or 'never'")
         self._edge_check_cache = OrderedDict()
         self.edge_cache_hits = 0
         self.edge_cache_misses = 0
         if config.steering_policy not in ("legacy", "robot_l1", "robot_rms"):
             raise ValueError("steering_policy must be 'legacy', 'robot_l1', or 'robot_rms'")
-        for name in ("stepsize", "steer_step_size", "max_connection_radius", "nl_steer_step_size"):
+        for name in ("stepsize", "steer_step_size", "max_connection_radius", "nl_steer_step_size",
+                     "nl_max_steer_step_size", "nl_connection_radius"):
             value = getattr(config, name)
             if not np.isfinite(value) or value < 0:
                 raise ValueError(f"{name} must be finite and nonnegative")
+        if (isinstance(config.nl_extend_steps, bool)
+                or not isinstance(config.nl_extend_steps, int)
+                or config.nl_extend_steps < 1):
+            raise ValueError("nl_extend_steps must be a positive integer")
         for name in ("steer_l1_step", "steer_rms_step"):
             value = getattr(config, name)
             if not np.isfinite(value) or value <= 0:
@@ -732,6 +750,8 @@ class BaseRRTstar(BasePlanner):
         self.check = set()
         self.blacklist_mode = set()
         self.home_pose_attempted_modes: set = set()
+        self._mode_entry_q: Dict[Mode, Configuration] = {}
+        self._mode_anchor_queue: Dict[Mode, List[Configuration]] = {}
         self.collision_free_sampler = make_collision_free_sampler(
             self.env,
             self.config,
@@ -739,7 +759,12 @@ class BaseRRTstar(BasePlanner):
         )
         if self.has_path_constraints:
             self.collision_free_sampler = ConstraintSampler(
-                self.collision_free_sampler, self.constraint_provider, config.nl_projection)
+                self.collision_free_sampler, self.constraint_provider, config.nl_projection,
+                seed_fn=self._get_seed_for_mode,
+                seeded_probability=config.nonlinear_seeded_probability,
+                seeded_block=config.nonlinear_seeded_block,
+                local_sigma=config.nonlinear_local_sigma)
+        self._last_certified_nl_edge = None
         # timing instrumentation
         self._sampling_time: float = 0.0
         self._coll_checking_time: float = 0.0
@@ -774,25 +799,38 @@ class BaseRRTstar(BasePlanner):
     def _edge_collision_free(
         self, q1: "Configuration", q2: "Configuration", mode: "Mode"
     ) -> bool:
-        if self.has_path_constraints and not self.constraint_provider.for_mode(mode).edge_satisfied(
-                q1, q2, should_stop=self._planning_expired):
-            return False
         capacity = self.config.edge_check_cache_size
-        if not capacity:
-            return self.env.is_edge_collision_free(q1, q2, mode)
-        a, b = q1.state(), q2.state()
-        key = (mode, a.dtype.str, a.shape, a.tobytes(),
-               b.dtype.str, b.shape, b.tobytes(),
-               self.env.collision_resolution, self.env.collision_tolerance)
-        if key in self._edge_check_cache:
-            self.edge_cache_hits += 1
-            self._edge_check_cache.move_to_end(key)
-            return self._edge_check_cache[key]
-        self.edge_cache_misses += 1
+        key = None
+        if capacity:
+            a, b = q1.state(), q2.state()
+            key = (mode, a.dtype.str, a.shape, a.tobytes(),
+                   b.dtype.str, b.shape, b.tobytes(),
+                   self.env.collision_resolution, self.env.collision_tolerance)
+            if key in self._edge_check_cache:
+                self.edge_cache_hits += 1
+                self._edge_check_cache.move_to_end(key)
+                return self._edge_check_cache[key]
+        edge_already_certified = (
+            self._last_certified_nl_edge is not None
+            and self._last_certified_nl_edge[0] is mode
+            and self._last_certified_nl_edge[1] is q1
+            and self._last_certified_nl_edge[2] is q2
+        )
+        if (self.has_path_constraints and not edge_already_certified
+                and not self.constraint_provider.for_mode(mode).edge_satisfied(
+                    q1, q2, should_stop=self._planning_expired)):
+            if capacity and not self._planning_expired():
+                self.edge_cache_misses += 1
+                self._edge_check_cache[key] = False
+                if len(self._edge_check_cache) > capacity:
+                    self._edge_check_cache.popitem(last=False)
+            return False
         result = self.env.is_edge_collision_free(q1, q2, mode)
-        self._edge_check_cache[key] = result
-        if len(self._edge_check_cache) > capacity:
-            self._edge_check_cache.popitem(last=False)
+        if capacity:
+            self.edge_cache_misses += 1
+            self._edge_check_cache[key] = result
+            if len(self._edge_check_cache) > capacity:
+                self._edge_check_cache.popitem(last=False)
         return result
 
     def clear_edge_check_cache(self):
@@ -814,13 +852,25 @@ class BaseRRTstar(BasePlanner):
         return active.project(q, self.constraint_provider.fixed_robots(pinned),
                               nonlinear_method=self.config.nl_projection)
 
+    def _transition_constraints_for_seed(self, q, mode, next_ids, base_constraints):
+        """Bind newly introduced incoming nonlinear constraints to the candidate successor mode."""
+        if not self.has_nonlinear_constraints or not next_ids:
+            return base_constraints
+        if not self.constraint_provider.incoming_nonlinear_constraints(mode, next_ids):
+            return base_constraints
+        target = tuple(next_ids)
+        for successor in self.env.get_next_modes(q, mode):
+            if tuple(successor.task_ids) == target:
+                return self.constraint_provider.for_transition(
+                    mode, next_ids, successor_mode=successor
+                )
+        return base_constraints
+
     def _project_transition(self, q, mode, next_ids, task):
         pinned = {robot: q[self.env.robots.index(robot)].copy() for robot in task.robots}
         active = self.constraint_provider.for_transition(mode, next_ids)
-        candidate = self._project_configuration(q, mode, pinned, active)
-        if candidate is not None and self._incoming_transition_valid(candidate, mode, next_ids):
-            return candidate
-        return None
+        active = self._transition_constraints_for_seed(q, mode, next_ids, active)
+        return self._project_configuration(q, mode, pinned, active)
 
     def _incoming_transition_valid(self, q, mode, next_ids):
         """Evaluate successor constraints and collisions after the attachment switch."""
@@ -832,7 +882,9 @@ class BaseRRTstar(BasePlanner):
                 return True
         return False
 
-    def _project_transition_seed(self, q, mode, pinned, constraints):
+    def _project_transition_seed(self, q, mode, pinned, constraints, next_ids=None):
+        if next_ids is not None:
+            constraints = self._transition_constraints_for_seed(q, mode, next_ids, constraints)
         candidate = self._project_configuration(q, mode, pinned, constraints)
         if (candidate is not None or not self.config.repair_affine_transition_seeds
                 or not pinned or constraints is None or constraints.has_nonlinear):
@@ -939,7 +991,7 @@ class BaseRRTstar(BasePlanner):
             self.save_tree_data()
 
         for new_mode in new_modes:
-            if q is not None and self.has_path_constraints and not self._collision_free(q, new_mode):
+            if q is not None and not self._collision_free(q, new_mode):
                 continue
             if new_mode in self.modes:
                 continue
@@ -947,6 +999,7 @@ class BaseRRTstar(BasePlanner):
                 continue
 
             self.modes.append(new_mode)
+            self._mode_entry_q[new_mode] = self.env.get_start_pos() if q is None else q
             self.add_tree(new_mode, tree_instance)
 
         if self.config.apply_long_horizon and mode in self.modes:
@@ -971,7 +1024,9 @@ class BaseRRTstar(BasePlanner):
         if n.id not in self.transition_node_ids[mode]:
             self.transition_node_ids[mode].append(n.id)
 
-    def convert_node_to_transition_node(self, mode: Mode, n: Node) -> None:
+    def convert_node_to_transition_node(
+        self, mode: Mode, n: Node, *, local_rewiring: bool = False
+    ) -> None:
         """
         Marks a node as potential transition node in the specified mode and adds it as a start node for each subsequent mode.
 
@@ -1015,13 +1070,17 @@ class BaseRRTstar(BasePlanner):
             )[0]
 
             # need to rewire tree of next mode as well
-            if len(self.trees[next_mode].get_node_ids_subtree(tree)) > 1:
+            if (
+                not (self.config.defer_rewiring and not self.operation.init_sol)
+                and len(self.trees[next_mode].get_node_ids_subtree(tree)) > 1
+            ):
                 N_near_batch, n_near_costs, node_indices = self.near(
-                    next_mode, n, index, tree=tree
+                    next_mode, n, index, tree=tree, local_rewiring=local_rewiring
                 )
                 batch_cost = self.env.cost.batch_edge_cost(n.state.q, N_near_batch)
                 if self.rewire(
-                    next_mode, node_indices, n, batch_cost, n_near_costs, tree
+                    next_mode, node_indices, n, batch_cost, n_near_costs, tree,
+                    near_batch=N_near_batch,
                 ):
                     self.update_cost(next_mode, n)
 
@@ -1339,21 +1398,221 @@ class BaseRRTstar(BasePlanner):
                 pinned[robot] = goal[end_idx : end_idx + dim]
                 end_idx += dim
 
+            # A collision of the fixed robots with the world cannot be
+            # repaired by resampling the free robots.
+            if self.has_path_constraints and self.env.supports_partial_collision_checks:
+                fixed_q = self.env.get_start_pos().state().copy()
+                for robot, values in pinned.items():
+                    fixed_q[self.env.robot_idx[robot]] = values
+                try:
+                    fixed_valid = self.env.is_collision_free_for_robot(task.robots, fixed_q, mode)
+                except NotImplementedError:
+                    fixed_valid = True
+                if not fixed_valid:
+                    failed_attempts += 1
+                    continue
+
             constraints = (self.constraint_provider.for_transition(mode, next_ids)
                            if self.has_path_constraints else None)
-            # Try home pose + pinned once per mode across all calls
+            # Deterministic transition seeds per mode: anchor free robots to the mode's
+            # entry pose (with nearest GoalSet member) and the start/home pose. In "auto"
+            # mode, entry anchoring is used for constrained problems; unconstrained tasks
+            # keep the retracted home pose. When at least 3 transition seeds are budgeted,
+            # emit both so cluttered workspaces retain home.
+            use_entry_anchor = (
+                self.config.anchor_transition_seeds == "always"
+                or (
+                    self.config.anchor_transition_seeds == "auto"
+                    and self.has_path_constraints
+                )
+            )
             if mode not in self.home_pose_attempted_modes:
                 self.home_pose_attempted_modes.add(mode)
                 home = self.env.get_start_pos()
-                q = self.env.sample_config_uniform_in_limits() # this is completely overwritten
-                for i, robot in enumerate(self.env.robots):
-                    q[i] = pinned[robot] if robot in pinned else home[i].copy()
-                q = self._project_transition_seed(q, mode, pinned, constraints)
-                if (q is not None and self._collision_free(q, mode)
-                        and self._incoming_transition_valid(q, mode, next_ids)):
-                    return q
+                if use_entry_anchor:
+                    entry_q = self._mode_entry_q.get(mode)
+                    if entry_q is not None and not np.array_equal(entry_q.state(), home.state()):
+                        # On nonlinear modes, only queue home as a separate anchor if
+                        # home is already on the mode's manifold; otherwise keep home
+                        # strictly as fallback if entry_q fails (projecting an off-manifold
+                        # home pose can land outside confined workspaces like mazes).
+                        if constraints is not None and constraints.has_nonlinear and not constraints.satisfied(home):
+                            self._mode_anchor_queue[mode] = [entry_q]
+                        else:
+                            self._mode_anchor_queue[mode] = [entry_q, home]
+                    else:
+                        self._mode_anchor_queue[mode] = [home]
+                else:
+                    self._mode_anchor_queue[mode] = [home]
 
-            q = self._sample_collision_free(mode, pinned, constraints)
+            anchor_queue = self._mode_anchor_queue.get(mode)
+            if anchor_queue:
+                separate_anchors = use_entry_anchor and self.config.transition_nodes >= 3
+                anchors_to_try = [anchor_queue.pop(0)] if separate_anchors else list(anchor_queue)
+                if not separate_anchors:
+                    anchor_queue.clear()
+                for anchor in anchors_to_try:
+                    if (
+                        use_entry_anchor
+                        and isinstance(task.goal, GoalSet)
+                        and len(task.goal.goals) > 1
+                    ):
+                        ref_parts = np.concatenate(
+                            [anchor[self.env.robots.index(r)] for r in task.robots]
+                        )
+                        ordered_goals = sorted(
+                            (np.asarray(g, dtype=float).reshape(-1) for g in task.goal.goals),
+                            key=lambda g_vec: float(np.linalg.norm(g_vec - ref_parts)),
+                        )
+                    else:
+                        ordered_goals = [goal]
+                    for g_vec in ordered_goals:
+                        if self._planning_expired():
+                            return None
+                        g_pinned = {}
+                        g_off = 0
+                        for robot in task.robots:
+                            dim = self.env.robot_dims[robot]
+                            g_pinned[robot] = g_vec[g_off : g_off + dim]
+                            g_off += dim
+                        q = self.env.sample_config_uniform_in_limits()
+                        for i, robot in enumerate(self.env.robots):
+                            q[i] = g_pinned[robot] if robot in g_pinned else anchor[i].copy()
+                        q = self._project_transition_seed(q, mode, g_pinned, constraints, next_ids=next_ids)
+                        if (q is not None and self._collision_free(q, mode)
+                                and self._incoming_transition_valid(q, mode, next_ids)):
+                            return q
+
+            # On nonlinear modes, generate diverse transition roots certified
+            # to lie in the same collision-free connected component as entry_q /
+            # the explored forward tree: perturb free robots from a reachable
+            # state, verify a collision-free free-robot move (rejecting jumps
+            # across enclosing walls), then pin task.robots to the goal and
+            # project. Falls back to global sampling if all attempts fail.
+            if (
+                self.has_path_constraints
+                and constraints is not None
+                and constraints.has_nonlinear
+            ):
+                tree = self.trees.get(mode)
+                fwd = (
+                    (tree.subtree if getattr(tree, "order", 1) == 1 else tree.subtree_b)
+                    if tree is not None
+                    else {}
+                )
+                fwd_list = tuple(fwd.values()) if fwd else ()
+                entry_q = self._mode_entry_q.get(mode)
+                if fwd_list or entry_q is not None:
+                    mode_active = self.constraint_provider.for_mode(mode)
+                    existing_qs = [
+                        n.state.q.state()
+                        for nid in self.transition_node_ids.get(mode, ())
+                        if tree is not None
+                        and (n := tree.subtree.get(nid) or tree.subtree_b.get(nid)) is not None
+                    ]
+                    free_robots = [r for r in self.env.robots if r not in pinned]
+                    free_indices = (
+                        np.asarray(
+                            [j for r in free_robots for j in self.env.robot_idx[r]],
+                            dtype=int,
+                        )
+                        if free_robots
+                        else np.empty(0, dtype=int)
+                    )
+                    lo_free = self.env.limits[0, free_indices] if len(free_indices) else None
+                    hi_free = self.env.limits[1, free_indices] if len(free_indices) else None
+                    for attempt_i in range(12):
+                        if self._planning_expired():
+                            return None
+                        anchor_q = (
+                            random.choice(fwd_list).state.q
+                            if fwd_list
+                            else entry_q
+                        )
+                        if len(free_indices):
+                            # Perturb free robots locally on the manifold from anchor_q
+                            # and certify BOTH collision-freedom AND manifold feasibility
+                            # along the edge (preventing hops over enclosing walls).
+                            cand_vals = anchor_q.state().copy()
+                            cand_vals[free_indices] = np.clip(
+                                cand_vals[free_indices]
+                                + np.random.normal(0.0, 0.35, len(free_indices)),
+                                lo_free,
+                                hi_free,
+                            )
+                            task_pinned = {
+                                r: anchor_q[self.env.robots.index(r)].copy()
+                                for r in task.robots
+                            }
+                            q_free_cfg = self._project_configuration(
+                                anchor_q.from_flat(cand_vals),
+                                mode,
+                                task_pinned,
+                                mode_active,
+                            )
+                            if q_free_cfg is None:
+                                continue
+                            if not (
+                                self._collision_free(q_free_cfg, mode)
+                                and self._check_edge_cf(anchor_q, q_free_cfg, mode)
+                            ):
+                                continue
+                            base_q = q_free_cfg
+                        else:
+                            base_q = anchor_q
+
+                        if isinstance(task.goal, GoalSet) and len(task.goal.goals) > 1:
+                            ref_parts = np.concatenate(
+                                [base_q[self.env.robots.index(r)] for r in task.robots]
+                            )
+                            best_g = min(
+                                (np.asarray(g, dtype=float).reshape(-1) for g in task.goal.goals),
+                                key=lambda g_vec: float(np.linalg.norm(g_vec - ref_parts)),
+                            )
+                            g_off = 0
+                            g_pinned = {}
+                            for robot in task.robots:
+                                dim = self.env.robot_dims[robot]
+                                g_pinned[robot] = best_g[g_off : g_off + dim]
+                                g_off += dim
+                        else:
+                            g_pinned = pinned
+
+                        q_seed = base_q.from_flat(base_q.state().copy())
+                        for robot, values in g_pinned.items():
+                            q_seed[self.env.robots.index(robot)] = values.copy()
+                        q_proj = self._project_transition_seed(
+                            q_seed, mode, g_pinned, constraints, next_ids=next_ids
+                        )
+                        if (
+                            q_proj is not None
+                            and not any(np.array_equal(q_proj.state(), eq) for eq in existing_qs)
+                            and self._collision_free(q_proj, mode)
+                            and self._incoming_transition_valid(q_proj, mode, next_ids)
+                        ):
+                            return q_proj
+                    # If this nonlinear mode already has reachable transition root(s),
+                    # do not fall back to uncertified global box sampling (which can
+                    # plant exterior Voronoi black holes outside confined workspaces).
+                    if existing_qs:
+                        return None
+
+            sample_constraints = constraints
+            if (
+                constraints is not None
+                and self.has_nonlinear_constraints
+                and next_ids
+                and self.constraint_provider.incoming_nonlinear_constraints(mode, next_ids)
+            ):
+                q_tpl = self.env.get_start_pos().from_flat(
+                    self.env.get_start_pos().state().copy()
+                )
+                for robot, values in pinned.items():
+                    q_tpl[self.env.robots.index(robot)] = values.copy()
+                sample_constraints = self._transition_constraints_for_seed(
+                    q_tpl, mode, next_ids, constraints
+                )
+            q = self._sample_collision_free(mode, pinned, sample_constraints)
             if q is not None and self._incoming_transition_valid(q, mode, next_ids):
                 # self.env.show(False)
                 return q
@@ -1391,11 +1650,13 @@ class BaseRRTstar(BasePlanner):
                 ):
                     transitions = self.informed.generate_transitions(
                         self.modes,
-                        self.config.informed_batch_size,
+                        1,
                         self.operation.path_shortcutting_interpolated,
+                        max_attempts_per_sample=self.config.informed_proposal_batch_size,
                         requested_mode=mode,
                         max_samples=1,
                         project_transition=self._project_transition if self.has_path_constraints else None,
+                        validate_successor=self._collision_free if self.has_nonlinear_constraints else None,
                         should_stop=self._planning_expired,
                     )
                     return transitions[0][0] if transitions else None
@@ -1403,6 +1664,13 @@ class BaseRRTstar(BasePlanner):
             q = self.sample_transition_configuration(mode)
 
             if q is None:
+                tids = transition_node_ids.get(mode)
+                if tids:
+                    tid = np.random.choice(tids)
+                    tr = self.trees[mode]
+                    node = tr.subtree.get(tid) or tr.subtree_b.get(tid)
+                    if node is not None:
+                        return node.state.q
                 return
 
             return q
@@ -1453,8 +1721,9 @@ class BaseRRTstar(BasePlanner):
 
         states = self.informed.generate_samples(
             self.modes,
-            self.config.informed_batch_size,
+            1,
             self.operation.path_shortcutting_interpolated,
+            max_attempts_per_sample=self.config.informed_proposal_batch_size,
             requested_mode=mode,
             max_samples=1,
             project_candidate=self._project_configuration if self.has_path_constraints else None,
@@ -1530,10 +1799,32 @@ class BaseRRTstar(BasePlanner):
 
         if np.equal(n_nearest.state.q.state(), q_rand.state()).all():
             return None
-        q_nearest = n_nearest.state.q.state()
+        q_nearest_cfg = n_nearest.state.q
+        q_nearest = q_nearest_cfg.state()
         direction = q_rand.q - q_nearest
         active = self.constraint_provider.for_mode(mode) if self.has_path_constraints else None
         has_nonlinear = active is not None and active.has_nonlinear
+        if has_nonlinear and i == 1 and self.config.nl_max_steer_step_size > (self.config.nl_steer_step_size or 0.0) > 0:
+            d = (float(np.asarray(dist).item()) if self.config.distance_metric == "max_euclidean"
+                 else float(batch_config_dist(q_nearest_cfg, [q_rand], metric="max_euclidean")[0]))
+            min_step = self.config.nl_steer_step_size
+            step = min(self.config.nl_max_steer_step_size, d)
+            while True:
+                q_try = q_rand.q if step >= d - 1e-12 else q_nearest + direction * (step / d)
+                q_projected = active.project(
+                    q_nearest_cfg.from_flat(q_try), nonlinear_method=self.config.nl_projection
+                )
+                if q_projected is not None and not np.array_equal(q_projected.state(), q_nearest):
+                    if active.edge_satisfied(
+                        q_nearest_cfg, q_projected,
+                        should_stop=self._planning_expired, endpoints_checked=True,
+                    ):
+                        self._last_certified_nl_edge = (mode, q_nearest_cfg, q_projected)
+                        return State(q_projected, mode)
+                if step <= min_step + 1e-12 or self._planning_expired():
+                    return None
+                step = max(min_step, 0.5 * step)
+
         step_size = (self.config.nl_steer_step_size if has_nonlinear else 0) or self.config.steer_step_size
         if step_size or self.config.steering_policy == "legacy":
             if self.config.distance_metric != "max_euclidean":
@@ -1562,6 +1853,13 @@ class BaseRRTstar(BasePlanner):
             state_new = State(q_projected, mode)
         return state_new
 
+    def connection_radius(self, mode: Mode) -> float:
+        """Cap nonlinear neighbor searches and direct connections independently of steering."""
+        radius = self.config.nl_connection_radius
+        if radius and self.constraint_provider.for_mode(mode).has_nonlinear:
+            return min(self.max_connection_radius, radius)
+        return self.max_connection_radius
+
     def near(
         self,
         mode: Mode,
@@ -1569,6 +1867,7 @@ class BaseRRTstar(BasePlanner):
         n_nearest_idx: int,
         set_dists: NDArray = None,
         tree: str = "",
+        local_rewiring: bool = False,
     ) -> Tuple[NDArray, NDArray, NDArray]:
         """
         Retrieves neighbors of a node within a calculated radius for the given mode.
@@ -1579,6 +1878,7 @@ class BaseRRTstar(BasePlanner):
             n_nearest_idx (int): Index of the nearest node to n_new.
             set_dists (Optional[NDArray]): Precomputed distances from n_new to all nodes in the specified subtree.
             tree (str): Identifier of subtree in which the nearest node is searched for
+            local_rewiring (bool): Use nonlinear steering scale when the radius is automatic.
 
         Returns:
             Tuple:
@@ -1593,9 +1893,19 @@ class BaseRRTstar(BasePlanner):
                 n_new.state.q, batch_subtree, self.config.distance_metric
             )
         vertices = self.trees[mode].get_number_of_nodes_in_tree()
+        radius_cap = self.connection_radius(mode)
+        # Dense shortcut paths use the local scale also in their unconstrained modes.
+        if (
+            local_rewiring
+            and not self.config.max_connection_radius
+            and not self.config.nl_connection_radius
+            and self.config.nl_steer_step_size
+            and self.has_nonlinear_constraints
+        ):
+            radius_cap = min(radius_cap, self.config.nl_steer_step_size)
         r = np.minimum(
             self.gamma_rrtstar * (np.log(vertices) / vertices) ** (1 / self.d),
-            self.max_connection_radius,
+            radius_cap,
         )
         indices = find_nearest_indices(set_dists, r)  # indices of batch_subtree
         if np.size(n_nearest_idx) and n_nearest_idx not in indices:
@@ -1605,6 +1915,87 @@ class BaseRRTstar(BasePlanner):
         n_near_costs = self.operation.costs[node_indices]
         N_near_batch = batch_subtree[indices]
         return N_near_batch, n_near_costs, node_indices
+
+    def _extract_robot_single_goal(self, task, robot: str) -> Optional[NDArray]:
+        if not isinstance(task.goal, SingleGoal) or robot not in task.robots:
+            return None
+        g = np.asarray(task.goal.goal, dtype=float).reshape(-1)
+        off = 0
+        for r in task.robots:
+            dim = self.env.robot_dims[r]
+            if r == robot:
+                return g[off : off + dim]
+            off += dim
+        return None
+
+    def _mode_lb_spec(self, mode: Mode):
+        cache = getattr(self, "_mode_lb_cache", None)
+        if cache is None:
+            cache = self._mode_lb_cache = {}
+        key = tuple(mode.task_ids)
+        if key in cache:
+            return cache[key]
+        geom = getattr(self.env.cost, "joint_norm_geometry", None)
+        if geom is None or not hasattr(self.env, "tasks"):
+            cache[key] = None
+            return None
+        slices = self.env.get_start_pos()._array_slice
+        is_euclid = geom.metric == "euclidean"
+
+        def _dist(a, b):
+            diff = a - b
+            return float(np.linalg.norm(diff)) if is_euclid else float(np.max(np.abs(diff)))
+
+        seq = getattr(self.env, "sequence", None)
+        term_ids = getattr(self.env, "_terminal_task_ids", None)
+        specs = []
+        for r_idx, robot in enumerate(self.env.robots):
+            tid = mode.task_ids[r_idx]
+            g_cur = self._extract_robot_single_goal(self.env.tasks[tid], robot)
+            if g_cur is None:
+                continue
+            tail = 0.0
+            if seq is not None and seq.count(tid) == 1:
+                pos = seq.index(tid)
+                prev_g = g_cur
+                for next_tid in seq[pos + 1 :]:
+                    next_g = self._extract_robot_single_goal(self.env.tasks[next_tid], robot)
+                    if next_g is not None:
+                        tail += _dist(prev_g, next_g)
+                        prev_g = next_g
+            elif term_ids is not None and tid != term_ids[r_idx]:
+                g_term = self._extract_robot_single_goal(self.env.tasks[term_ids[r_idx]], robot)
+                if g_term is not None:
+                    tail = _dist(g_cur, g_term)
+            s_i, e_i = slices[r_idx]
+            specs.append((s_i, e_i, g_cur, tail))
+        entry = (geom, tuple(specs)) if specs else None
+        cache[key] = entry
+        return entry
+
+    def _remaining_cost_lb_batch(self, qs_2d: NDArray, mode: Mode) -> Optional[NDArray]:
+        entry = self._mode_lb_spec(mode)
+        if entry is None:
+            return None
+        geom, specs = entry
+        m = qs_2d.shape[0]
+        is_euclid = geom.metric == "euclidean"
+        is_max = geom.reduction == "max"
+        sum_l = np.zeros(m, dtype=float)
+        max_l = np.zeros(m, dtype=float) if is_max else None
+        for s_i, e_i, g_cur, tail in specs:
+            diff = qs_2d[:, s_i:e_i] - g_cur
+            if is_euclid:
+                d = np.sqrt(np.einsum("ij,ij->i", diff, diff))
+            else:
+                d = np.max(np.abs(diff), axis=1)
+            lr = d + tail
+            sum_l += lr
+            if is_max:
+                np.maximum(max_l, lr, out=max_l)
+        if is_max:
+            return max_l + geom.sum_weight * sum_l
+        return sum_l
 
     def find_parent(
         self,
@@ -1629,12 +2020,24 @@ class BaseRRTstar(BasePlanner):
             if c_min >= cost_bound:
                 connection = None
             c_min = min(c_min, cost_bound)
-        valid_mask = c_new_tensor < c_min
+        if self.config.prune_rewiring:
+            c_best = self.operation.cost
+            if np.isfinite(c_best):
+                h_arr = self._remaining_cost_lb_batch(n_new.state.q.state()[None, :], mode)
+                h_new = float(h_arr[0]) if h_arr is not None else 0.0
+                eff_bound = min(c_min, c_best - h_new)
+            else:
+                eff_bound = c_min
+            valid_mask = c_new_tensor < (eff_bound - 1e-5)
+        else:
+            valid_mask = c_new_tensor < c_min
         if np.any(valid_mask):
             sorted_indices = np.where(valid_mask)[0][
                 np.argsort(c_new_tensor[valid_mask])
             ]
             for idx in sorted_indices:
+                if self._planning_expired():
+                    break
                 node = self.trees[mode].subtree.get(node_indices[idx].item())
                 if self._check_edge_cf(node.state.q, n_new.state.q, mode):
                     return node, batch_cost[idx]
@@ -1664,6 +2067,7 @@ class BaseRRTstar(BasePlanner):
         batch_cost: NDArray,
         n_near_costs: NDArray,
         tree: str = "",
+        near_batch: Optional[NDArray] = None,
     ) -> bool:
         """
         Rewires neighboring nodes by updating their parent connection to n_new if a lower-cost path is established.
@@ -1680,19 +2084,56 @@ class BaseRRTstar(BasePlanner):
         """
 
         rewired = False
+        prune = getattr(getattr(self, "config", None), "prune_rewiring", False)
+        if prune:
+            c_best = self.operation.cost
+            if np.isfinite(c_best):
+                if n_new.cost >= c_best:
+                    return False
+                h_new_arr = self._remaining_cost_lb_batch(n_new.state.q.state()[None, :], mode)
+                if h_new_arr is not None and n_new.cost + float(h_new_arr[0]) >= c_best:
+                    return False
         c_potential_tensor = n_new.cost + batch_cost
 
-        improvement_mask = c_potential_tensor < n_near_costs
+        if prune:
+            improvement_mask = c_potential_tensor < (n_near_costs - 1e-4)
+            c_best = self.operation.cost
+            if np.isfinite(c_best) and np.any(improvement_mask):
+                cand_idx = np.nonzero(improvement_mask)[0]
+                if near_batch is not None:
+                    cand_qs = near_batch[cand_idx]
+                else:
+                    cand_qs = np.vstack([
+                        self.trees[mode].get_node(node_indices[k].item(), tree).state.q.state()
+                        for k in cand_idx
+                    ])
+                h_cand = self._remaining_cost_lb_batch(cand_qs, mode)
+                if h_cand is not None:
+                    keep = (c_potential_tensor[cand_idx] + h_cand) < c_best
+                    improvement_mask[cand_idx[~keep]] = False
+                else:
+                    improvement_mask &= c_potential_tensor < c_best
+        else:
+            improvement_mask = c_potential_tensor < n_near_costs
 
         if np.any(improvement_mask):
+            expired = getattr(self, "_planning_expired", None)
+            update_cost = getattr(self, "update_cost", None)
             improved_indices = np.nonzero(improvement_mask)[0]
+            if len(improved_indices) > 1:
+                improved_indices = improved_indices[
+                    np.argsort(n_near_costs[improved_indices])
+                ]
 
             for idx in improved_indices:
+                if expired is not None and expired():
+                    break
                 n_near = self.trees[mode].get_node(node_indices[idx].item(), tree)
                 if (
                     n_near is n_new.parent
                     or n_near.cost == np.inf
                     or n_near.id == n_new.id
+                    or c_potential_tensor[idx] >= n_near.cost
                 ):
                     continue
                 if (
@@ -1715,7 +2156,9 @@ class BaseRRTstar(BasePlanner):
 
                         n_near.cost = c_potential_tensor[idx]
                         n_near.cost_to_parent = batch_cost[idx]
-                        if n_near.children != []:
+                        if n_near.children:
+                            if update_cost is not None:
+                                update_cost(mode, n_near)
                             rewired = True
         return rewired
 
@@ -1782,7 +2225,7 @@ class BaseRRTstar(BasePlanner):
             ::-1
         ]  # includes transiiton node twice
         self.operation.path_shortcutting_interpolated = (
-            interpolate_path(path_shortcutting)
+            interpolate_path(self.operation.path_shortcutting)
         )
         if (
             (
@@ -1912,8 +2355,9 @@ class BaseRRTstar(BasePlanner):
             # not working for unordered envs
             frontier_modes = set()
 
+            reached_modes = set(self.modes)
             for m in self.modes:
-                if not m.next_modes:
+                if not any(successor in reached_modes for successor in m.next_modes):
                     frontier_modes.add(m)
 
             p_frontier = self.config.frontier_mode_sampling_probability
@@ -2055,13 +2499,23 @@ class BaseRRTstar(BasePlanner):
             existing_node = tree.find_node(state)
             node = existing_node if existing_node is not None else Node(state, self.operation)
             if mode != state.mode:
-                self.convert_node_to_transition_node(parent.state.mode, parent)
+                self.convert_node_to_transition_node(
+                    parent.state.mode, parent, local_rewiring=True
+                )
+
+            edge_c = self.env.cost.edge_cost(state.q, parent.state.q)
+            if existing_node is not None and parent.cost + edge_c >= existing_node.cost - 1e-12:
+                parent = existing_node
+                mode = existing_node.state.mode
+                continue
 
             index = np.where(tree.get_node_ids_subtree() == parent.id)
-            N_near_batch, n_near_costs, node_indices = self.near(state.mode, node, index)
+            N_near_batch, n_near_costs, node_indices = self.near(
+                state.mode, node, index, local_rewiring=True
+            )
             batch_cost = self.env.cost.batch_edge_cost(state.q, N_near_batch)
             if existing_node is None and mode != state.mode:
-                connection = (parent, self.env.cost.edge_cost(state.q, parent.state.q))
+                connection = (parent, edge_c)
             else:
                 connection = self.find_parent(
                     state.mode,
@@ -2079,14 +2533,15 @@ class BaseRRTstar(BasePlanner):
             if node.id not in (tree.subtree if target == "" else tree.subtree_b):
                 tree.add_node(node, target)
             if self.rewire(
-                state.mode, node_indices, node, batch_cost, self.operation.costs[node_indices]
+                state.mode, node_indices, node, batch_cost, self.operation.costs[node_indices],
+                near_batch=N_near_batch,
             ):
                 self.update_cost(state.mode, node)
             parent = node
 
             mode = node.state.mode
 
-        self.convert_node_to_transition_node(mode, parent)
+        self.convert_node_to_transition_node(mode, parent, local_rewiring=True)
         self.find_lb_transition_node(shortcutting_bool=False)
         # import matplotlib.pyplot as plt
         # fig, axes = plt.subplots(3, 2, figsize=(12, 15))

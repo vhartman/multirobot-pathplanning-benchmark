@@ -165,32 +165,37 @@ class RRTstar(BaseRRTstar):
                 n_nearest.state.q, state_new.q, active_mode
             ):
                 n_new = Node(state_new, self.operation)
-                if np.equal(n_new.state.q.state(), q_rand.state()).all():
-                    N_near_batch, n_near_costs, node_indices = self.near(
-                        active_mode, n_new, n_nearest_idx, set_dists
-                    )
+                if self.config.defer_rewiring and not self.operation.init_sol:
+                    edge_cost = self.env.cost.edge_cost(n_nearest.state.q, n_new.state.q)
+                    self._set_parent(n_new, n_nearest, edge_cost)
+                    self.trees[active_mode].add_node(n_new)
                 else:
-                    N_near_batch, n_near_costs, node_indices = self.near(
-                        active_mode, n_new, n_nearest_idx
+                    if np.equal(n_new.state.q.state(), q_rand.state()).all():
+                        N_near_batch, n_near_costs, node_indices = self.near(
+                            active_mode, n_new, n_nearest_idx, set_dists
+                        )
+                    else:
+                        N_near_batch, n_near_costs, node_indices = self.near(
+                            active_mode, n_new, n_nearest_idx
+                        )
+
+                    batch_cost = self.env.cost.batch_edge_cost(n_new.state.q, N_near_batch)
+                    parent, edge_cost = self.find_parent(
+                        active_mode,
+                        node_indices,
+                        n_new,
+                        n_nearest,
+                        batch_cost,
+                        n_near_costs,
                     )
-            
-                batch_cost = self.env.cost.batch_edge_cost(n_new.state.q, N_near_batch)
-                parent, edge_cost = self.find_parent(
-                    active_mode,
-                    node_indices,
-                    n_new,
-                    n_nearest,
-                    batch_cost,
-                    n_near_costs,
-                )
-                self._set_parent(n_new, parent, edge_cost)
-                self.trees[active_mode].add_node(n_new)
-            
-                if self.rewire(
-                    active_mode, node_indices, n_new, batch_cost, n_near_costs
-                ):
-                    self.update_cost(active_mode, n_new)
-            
+                    self._set_parent(n_new, parent, edge_cost)
+                    self.trees[active_mode].add_node(n_new)
+
+                    if self.rewire(
+                        active_mode, node_indices, n_new, batch_cost, n_near_costs
+                    ):
+                        self.update_cost(active_mode, n_new)
+
                 self.manage_transition(active_mode, n_new)
 
             if not optimize and self.operation.init_sol:

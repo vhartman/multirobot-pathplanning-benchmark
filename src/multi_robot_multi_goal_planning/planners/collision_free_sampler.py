@@ -317,11 +317,67 @@ class ConstraintSampler(AffineSampler):
     Its output is neither uniform on the manifold nor a Gibbs sample.
     """
 
-    def __init__(self, unconstrained, provider, nonlinear_method="backtracking"):
+    def __init__(self, unconstrained, provider, nonlinear_method="backtracking", *,
+                 seed_fn=None, seeded_probability=0.0, seeded_block="local",
+                 local_sigma=0.4):
         super().__init__(unconstrained, provider)
         if nonlinear_method not in ("backtracking", "slsqp_bands"):
             raise ValueError("Unknown nonlinear projection method")
         self.nonlinear_method = nonlinear_method
+        if not np.isfinite(seeded_probability) or not 0 <= seeded_probability <= 1:
+            raise ValueError("Nonlinear seeded probability must be finite and in [0, 1]")
+        if seeded_block not in ("robot", "coordinate", "local"):
+            raise ValueError("Nonlinear seeded block must be 'robot', 'coordinate', or 'local'")
+        if not np.isfinite(local_sigma) or local_sigma <= 0:
+            raise ValueError("Nonlinear local sigma must be finite and positive")
+        self.seed_fn = seed_fn
+        self.seeded_probability = seeded_probability
+        self.seeded_block = seeded_block
+        self.local_sigma = float(local_sigma)
+
+    def _proposal(self, mode, pinned, active=None, fixed=None):
+        """Resample a free block or local neighborhood of a tree state, or propose globally.
+
+        When affine inequalities coexist with nonlinear constraints, draw the
+        global seed uniformly from the affine polytope rather than projecting an
+        infeasible box sample onto the polytope boundary.
+        """
+        if (self.seeded_probability > 0 and self.seed_fn is not None
+                and np.random.random() < self.seeded_probability):
+            seed = self.seed_fn(mode)
+            if seed is not None:
+                q = self._copy_config(seed)
+                free = [r for r in self.env.robots if r not in (pinned or {})]
+                if free:
+                    if self.seeded_block == "local":
+                        indices = np.asarray(
+                            [i for r in free for i in self.env.robot_idx[r]], dtype=int
+                        )
+                        vals = q.state()
+                        vals[indices] = np.clip(
+                            vals[indices] + np.random.normal(0.0, self.local_sigma, len(indices)),
+                            self.env.limits[0, indices],
+                            self.env.limits[1, indices],
+                        )
+                    elif self.seeded_block == "coordinate":
+                        indices = [i for r in free for i in self.env.robot_idx[r]]
+                        index = np.random.choice(indices)
+                        lower, upper = self.env.limits[:, index]
+                        q.state()[index] = np.random.uniform(lower, upper)
+                    else:
+                        robot = np.random.choice(free)
+                        lower, upper = self.env.limits[:, self.env.robot_idx[robot]]
+                        q[self.env.robots.index(robot)] = np.random.uniform(lower, upper)
+                self._apply_pinned(q, pinned or {})
+                return q
+        if (active is not None and active.ineq_aff
+                and self.config.affine_sampler == "polytope"):
+            sampler = self._polytope_sampler(active, fixed or {})
+            if sampler is not None:
+                x = sampler.draw()
+                if x is not None:
+                    return self.env.get_start_pos().from_flat(x)
+        return self.env.sample_config_uniform_in_limits()
 
     def selected_sampler_name(self, mode=None):
         if mode is not None and self.provider.for_mode(mode).has_nonlinear:
@@ -332,9 +388,9 @@ class ConstraintSampler(AffineSampler):
         active = constraints if constraints is not None else self.provider.for_mode(mode)
         if not active.has_nonlinear:
             return super().sample(mode, pinned, constraints=active)
-        q = self.env.sample_config_uniform_in_limits()
-        q = active.project(q, self.provider.fixed_robots(pinned),
-                           nonlinear_method=self.nonlinear_method)
+        fixed = self.provider.fixed_robots(pinned)
+        q = self._proposal(mode, pinned, active, fixed)
+        q = active.project(q, fixed, nonlinear_method=self.nonlinear_method)
         if q is not None and self.env.is_collision_free(q, mode):
             return q
         return None
