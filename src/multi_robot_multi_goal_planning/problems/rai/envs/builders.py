@@ -2273,7 +2273,7 @@ def make_single_arm_stick_env(clutter = False):
 
     return C, [start_pose, goal_pose]
 
-def make_dual_arm_stick_env(clutter=False):
+def make_dual_arm_stick_env(clutter=False, num_waypoints=2, clutter_seed=None):
     C = ry.Config()
 
     C.addFrame("floor").setPosition([0, 0, 0.0]).setShape(
@@ -2318,9 +2318,27 @@ def make_dual_arm_stick_env(clutter=False):
 
     r1_xy_start_pos = [0.3, 0.3]
     r1_xy_goal_pos = [-0.3, -0.3]
-    
+
     r2_xy_start_pos = [-0.3, 0.3]
     r2_xy_goal_pos = [0.3, -0.3]
+
+    r1_xy_list = [
+        [0.3, 0.3],
+        [-0.3, -0.3],
+        [0.25, -0.30],
+        [-0.25, 0.30],
+        [0.30, 0.05],
+        [-0.30, -0.05],
+    ][:num_waypoints]
+    r2_xy_list = [
+        [-0.3, 0.3],
+        [0.3, -0.3],
+        [-0.25, -0.30],
+        [0.25, 0.30],
+        [-0.30, 0.05],
+        [0.30, -0.05],
+    ][:num_waypoints]
+    all_xy = r1_xy_list + r2_xy_list
 
     C.addFrame("start_pt").setParent(table
     ).setPosition(
@@ -2352,34 +2370,29 @@ def make_dual_arm_stick_env(clutter=False):
     ).setColor([1, 0, 0, 0.2])
 
     if clutter:
-        for i in range(10):
-            pos = np.random.uniform(-0.5, 1, 2)
-            pos[1] -= 0.7
-            size = np.random.uniform(0.1, 0.3, 2)
+        rng = np.random.default_rng(clutter_seed) if clutter_seed is not None else None
+        def _uni(lo, hi, n):
+            return rng.uniform(lo, hi, n) if rng is not None else np.random.uniform(lo, hi, n)
 
-            # avoid occluding start/goal: resample pos until neither start nor goal lies inside the obstacle footprint
+        for i in range(10):
+            pos = _uni(-0.5, 1, 2)
+            pos[1] -= 0.7
+            size = _uni(0.1, 0.3, 2)
+
+            # avoid occluding any waypoint: resample pos until all waypoints lie outside the obstacle footprint
             margin = 0.1
-            # the obs shape uses size[1] for both x and y extents (see below), so use that
-            hx = size[0] / 2.0
+            hx = size[1] / 2.0
             hy = size[1] / 2.0
 
             def _point_in_rect(pt, center, hx, hy, margin):
                 return (abs(pt[0] - center[0]) <= hx + margin) and (abs(pt[1] - center[1]) <= hy + margin)
 
-            # resample until both start and goal are outside the obstacle rectangle (with margin)
             max_tries = 100
             tries = 0
-            while (
-                _point_in_rect(r1_xy_start_pos, pos, hx, hy, margin)
-                or _point_in_rect(r1_xy_goal_pos, pos, hx, hy, margin)
-                or _point_in_rect(r2_xy_start_pos, pos, hx, hy, margin)
-                or _point_in_rect(r2_xy_goal_pos, pos, hx, hy, margin)
-            ) and tries < max_tries:
-                pos = np.random.uniform(-0.5, 1, 2)
+            while any(_point_in_rect(pt, pos, hx, hy, margin) for pt in all_xy) and tries < max_tries:
+                pos = _uni(-0.5, 1, 2)
                 pos[1] -= 0.7
                 tries += 1
-            
-            print(tries)
 
             C.addFrame(f"obs_{i}").setParent(
                 C.getFrame("table")
@@ -2448,13 +2461,129 @@ def make_dual_arm_stick_env(clutter=False):
         keyframes = solve_komo_problem(komo, 20, c_tmp, False, 3, -1.5)
         return keyframes[0]
 
-    r1_start_pose = compute_pose_from_pos("a1_", r1_xy_start_pos)
-    r1_goal_pose = compute_pose_from_pos("a1_", r1_xy_goal_pos)
-    
-    r2_start_pose = compute_pose_from_pos("a2_", r2_xy_start_pos)
-    r2_goal_pose = compute_pose_from_pos("a2_", r2_xy_goal_pos)
+    r1_poses = [compute_pose_from_pos("a1_", pt) for pt in r1_xy_list]
+    r2_poses = [compute_pose_from_pos("a2_", pt) for pt in r2_xy_list]
 
-    return C, [r1_start_pose, r1_goal_pose], [r2_start_pose, r2_goal_pose]
+    return C, r1_poses, r2_poses
+
+
+def make_dual_arm_stick_maze_env(num_waypoints=2):
+    """Dual UR10 arms sliding upright sticks through a structured tabletop S-maze."""
+    C = ry.Config()
+
+    C.addFrame("floor").setPosition([0, 0, 0.0]).setShape(
+        ry.ST.box, size=[20, 20, 0.02]
+    ).setColor([0.9, 0.9, 0.9]).setContact(0)
+
+    table = (
+        C.addFrame("table")
+        .setPosition([0, 0, 0.2])
+        .setShape(ry.ST.box, size=[2.0, 2.2, 0.06])
+        .setColor([0.78, 0.74, 0.68])
+        .setContact(1)
+    )
+
+    robot_path = str(ASSET_ROOT / "models/rai/ur10/ur10_vacuum.g")
+
+    def add_robot(prefix, base_pos):
+        C.addFile(robot_path, namePrefix=prefix).setParent(
+            table
+        ).setRelativePosition([base_pos[0], base_pos[1], 0]).setRelativeQuaternion(
+            [0.7071, 0, 0, -0.7071]
+        ).setJoint(ry.JT.rigid)
+
+        C.addFrame(f"{prefix}stick").setParent(C.getFrame(f"{prefix}ur_vacuum")).setShape(
+            ry.ST.cylinder, size=[0.3, 0.02]
+        ).setColor([0.12, 0.12, 0.14]).setRelativeQuaternion([0.707, 0, 0.707, 0]).setRelativePosition([0.2, 0, 0.0]).setContact(-1)
+
+        C.addFrame(f"{prefix}stick_ee").setParent(C.getFrame(f"{prefix}stick")).setShape(
+            ry.ST.sphere, size=[0.02]
+        ).setColor([0.85, 0.22, 0.16, 0.85] if prefix == "a1_" else [0.18, 0.45, 0.82, 0.85]).setRelativePosition([0, 0, 0.15]).setContact(-1)
+
+    add_robot("a1_", [-0.5, 0.5])
+    add_robot("a2_", [0.5, 0.5])
+
+    # Structured tabletop S-maze right in the active workspace x in [-0.43, 0.43], y in [-0.40, 0.36].
+    # Table top is z=0.23; stick_ee slides at z=0.26 (stick extends up to z=0.56);
+    # walls rise to z=0.34 (height 0.11), blocking the upright sticks while staying well below the wrists.
+    wall_h = 0.11
+    rail_h = 0.09
+    wall_color = [0.22, 0.26, 0.32]
+    rail_color = [0.35, 0.38, 0.42]
+
+    def add_wall(name, cx, cy, sx, sy, color=wall_color, h=wall_h):
+        C.addFrame(name).setParent(table).setRelativePosition(
+            [cx, cy, 0.03 + h / 2.0]
+        ).setShape(ry.ST.box, size=[sx, sy, h]).setColor(color).setContact(-2)
+
+    # Fully enclosed perimeter walls (no gaps: sticks stay strictly inside the maze arena)
+    add_wall("maze_wall_left", -0.425, -0.02, 0.03, 0.76, rail_color, rail_h)
+    add_wall("maze_wall_right", 0.425, -0.02, 0.03, 0.76, rail_color, rail_h)
+    add_wall("maze_wall_top", 0.0, 0.345, 0.88, 0.03, rail_color, rail_h)
+    add_wall("maze_wall_bot", 0.0, -0.385, 0.88, 0.03, rail_color, rail_h)
+
+    # Two staggered horizontal S-baffles: 3 corridors (~21-22cm wide) and ~25cm doorways
+    add_wall("maze_baffle_upper", -0.125, 0.10, 0.57, 0.03)   # x in [-0.41, +0.16], doorway right
+    add_wall("maze_baffle_lower", 0.125, -0.14, 0.57, 0.03)   # x in [-0.16, +0.41], doorway left
+
+    # Two short interior chicane fins attached to top/bottom center rails (leaving ~15cm passage)
+    add_wall("maze_fin_top", 0.0, 0.30, 0.03, 0.06)
+    add_wall("maze_fin_bot", 0.0, -0.34, 0.03, 0.06)
+
+    # Opposing S-maze waypoint schedules centered in the 3 corridors (y = +0.22, -0.02, -0.26)
+    r1_xy_list = [
+        [-0.27, 0.22],   # Lane 0 left (top-left)
+        [-0.27, -0.26],  # Lane 2 left (bottom-left: full S-traversal!)
+        [0.27, 0.22],    # Lane 0 right (top-right: S-traversal back up!)
+        [-0.27, -0.02],  # Lane 1 left (middle corridor left)
+    ][:num_waypoints]
+    r2_xy_list = [
+        [0.27, -0.26],   # Lane 2 right (bottom-right)
+        [0.27, 0.22],    # Lane 0 right (top-right: opposing full S-traversal!)
+        [-0.27, -0.26],  # Lane 2 left (bottom-left: opposing S-traversal back down!)
+        [0.27, -0.02],   # Lane 1 right (middle corridor right)
+    ][:num_waypoints]
+
+    # Subtle visual waypoint pads on the table surface (contact=0)
+    for idx, pt in enumerate(r1_xy_list):
+        C.addFrame(f"r1_wp_{idx}").setParent(table).setRelativePosition(
+            [pt[0], pt[1], 0.031]
+        ).setShape(ry.ST.cylinder, size=[0.004, 0.035]).setColor([0.85, 0.28, 0.20, 0.55]).setContact(0)
+    for idx, pt in enumerate(r2_xy_list):
+        C.addFrame(f"r2_wp_{idx}").setParent(table).setRelativePosition(
+            [pt[0], pt[1], 0.031]
+        ).setShape(ry.ST.cylinder, size=[0.004, 0.035]).setColor([0.20, 0.48, 0.85, 0.55]).setContact(0)
+
+    def compute_pose_from_pos(robot_prefix, pos):
+        c_tmp = ry.Config()
+        c_tmp.addConfigurationCopy(C)
+        robot_base = robot_prefix + "ur_base"
+        c_tmp.selectJointsBySubtree(c_tmp.getFrame(robot_base))
+        q_home = c_tmp.getJointState()
+
+        komo = ry.KOMO(c_tmp, phases=2, slicesPerPhase=1, kOrder=1, enableCollisions=True)
+        komo.addObjective([], ry.FS.accumulatedCollisions, [], ry.OT.ineq, [1e1], [-0.0])
+        komo.addControlObjective([], 0, 1e-1)
+        komo.addControlObjective([], 1, 1e-1)
+        komo.addObjective(
+            [1], ry.FS.position, [robot_prefix + "stick_ee"], ry.OT.eq, [1, 1, 0], [pos[0], pos[1], 0]
+        )
+        komo.addObjective(
+            [1], ry.FS.vectorZ, [robot_prefix + "stick_ee"], ry.OT.eq, [1], [0, 0, -1]
+        )
+        komo.addObjective(
+            [1], ry.FS.position, [robot_prefix + "stick_ee"], ry.OT.eq, [0, 0, 1], [0, 0, 0.26]
+        )
+        komo.addObjective(
+            times=[2, -1], feature=ry.FS.jointState, frames=[], type=ry.OT.eq, scale=[1e0], target=q_home
+        )
+        keyframes = solve_komo_problem(komo, 25, c_tmp, False, 3, -1.5)
+        return keyframes[0]
+
+    r1_poses = [compute_pose_from_pos("a1_", pt) for pt in r1_xy_list]
+    r2_poses = [compute_pose_from_pos("a2_", pt) for pt in r2_xy_list]
+
+    return C, r1_poses, r2_poses
 
 def make_egg_carton_env(num_boxes=9, view: bool = False):
     C = ry.Config()
@@ -5852,7 +5981,7 @@ def make_two_arms_on_a_gantry():
     return C, [k1, k2, k3, k4]
 
 
-def make_four_arms_on_a_gantry():
+def make_four_arms_on_a_gantry(*, sharp_boxes=False):
     robot_path = str(ASSET_ROOT / "models/rai/ur10/ur10_vacuum_upside_down.g")
 
     C = ry.Config()
@@ -5947,7 +6076,8 @@ def make_four_arms_on_a_gantry():
             pos = get_pos(j, k)
 
             C.addFrame("obj" + str(cnt)).setParent(floor).setShape(
-                ry.ST.ssBox, [size[0], size[1], size[2], 0.005]
+                (ry.ST.box if sharp_boxes else ry.ST.ssBox),
+                [size[0], size[1], size[2], 0.005],
             ).setRelativePosition([pos[0], pos[1], pos[2]]).setMass(0.1).setColor(
                 np.random.rand(3)
             ).setContact(1).setJoint(ry.JT.rigid)
@@ -7116,7 +7246,11 @@ def make_box_pile_env(
     random_orientation: bool = True,
     compute_all_keyframes = False,
     view: bool = False,
+    sequential: bool = False,
+    collision_tolerance: float = 0.01,
 ):
+    if sequential and compute_all_keyframes:
+        raise ValueError("Sequential keyframes require one robot assignment per box")
     assert num_boxes <= 9
 
     C = ry.Config()
@@ -7263,12 +7397,15 @@ def make_box_pile_env(
         C.view(True)
 
     keyframes = []
+    ik_scene = ry.Config()
+    ik_scene.addConfigurationCopy(C)
 
     def handover(
-        r1, r2, box_num, num_keyframes=1, relative_pose_at_handover=None, ref_pose=None
+        r1, r2, box_num, num_keyframes=1, relative_pose_at_handover=None, ref_pose=None,
+        initial_path=None
     ):
         c_tmp = ry.Config()
-        c_tmp.addConfigurationCopy(C)
+        c_tmp.addConfigurationCopy(ik_scene)
 
         box = "obj" + str(box_num)
         goal = "goal" + str(box_num)
@@ -7360,6 +7497,9 @@ def make_box_pile_env(
             target=q_home,
         )
 
+        if initial_path is not None:
+            komo.initWithPath(np.vstack([initial_path, q_home]))
+
         all_keyframes = []
         for _ in range(num_keyframes):
             max_attempts = 20
@@ -7406,9 +7546,9 @@ def make_box_pile_env(
 
         return all_keyframes
 
-    def pick_and_place(robot_prefix, box_num):
+    def pick_and_place(robot_prefix, box_num, initial_path=None):
         c_tmp = ry.Config()
-        c_tmp.addConfigurationCopy(C)
+        c_tmp.addConfigurationCopy(ik_scene)
 
         box = "obj" + str(box_num)
         goal = "goal" + str(box_num)
@@ -7467,6 +7607,9 @@ def make_box_pile_env(
             target=q_home,
         )
 
+        if initial_path is not None:
+            komo.initWithPath(np.vstack([initial_path, q_home]))
+
         solver = ry.NLP_Solver(komo.nlp(), verbose=10)
         solver.setOptions(damping=0.1, wolfe=0.001)
         retval = solver.solve()
@@ -7476,12 +7619,16 @@ def make_box_pile_env(
         if view:
             komo.view(True, "IK solution")
 
+        if not retval.dict()["feasible"]:
+            return None
+
         sol = komo.getPath()[:-1, :]
 
         return sol
 
     selected_robots = set()
     for i in range(num_boxes):
+        first_keyframe = len(keyframes)
         # check how the object is oriented, and if we can grasp and place it directly
         quat = C.getFrame("obj" + str(i)).getQuaternion()
         z_up = is_z_axis_up(quat)
@@ -7494,11 +7641,11 @@ def make_box_pile_env(
 
         if z_up:
             for r in robots:
-                selected_robots.add(r)
                 keyframe = pick_and_place(r, i)
                 print(keyframe)
                 if keyframe is None:
                     continue
+                selected_robots.add(r)
                 keyframes.append(("pick", [r], i, [keyframe]))
 
                 if not compute_all_keyframes:
@@ -7545,6 +7692,47 @@ def make_box_pile_env(
                     found_sol = True
                 if found_sol and not compute_all_keyframes:
                     break
+
+        if len(keyframes) == first_keyframe:
+            raise RuntimeError(f"No feasible pick/place keyframes for obj{i}")
+
+    def keyframes_are_collision_free(kind, robots, box_num, path):
+        scene = ry.Config()
+        scene.addConfigurationCopy(ik_scene)
+        if kind == "pick":
+            scene.selectJointsBySubtree(scene.getFrame(robots[0] + "ur_base"))
+        parents = [robot + "ur_vacuum" for robot in robots] + ["tray"]
+        for q, parent in zip(path, parents):
+            scene.setJointState(q)
+            if not scene.getCollisionFree() and scene.getCollisionsTotalPenetration() > collision_tolerance:
+                return False
+            scene.attach(parent, f"obj{box_num}")
+            scene.getFrame(f"obj{box_num}").setContact(-1)
+            if not scene.getCollisionFree() and scene.getCollisionsTotalPenetration() > collision_tolerance:
+                return False
+        return True
+
+    if sequential:
+        # Keep feasible keyframes; repair against the scene after earlier placements.
+        ik_scene.clear()
+        ik_scene.addConfigurationCopy(C)
+        updated = []
+        for kind, robots, box_num, paths in keyframes:
+            if not all(keyframes_are_collision_free(kind, robots, box_num, p) for p in paths):
+                if kind == "handover":
+                    paths = handover(*robots, box_num, initial_path=paths[0])
+                else:
+                    path = pick_and_place(robots[0], box_num, initial_path=paths[0])
+                    paths = [] if path is None else [path]
+            if not paths or not all(
+                keyframes_are_collision_free(kind, robots, box_num, p) for p in paths
+            ):
+                raise RuntimeError(f"No sequentially feasible keyframes for obj{box_num}")
+            updated.append((kind, robots, box_num, paths))
+            goal = C.getFrame(f"goal{box_num}")
+            ik_scene.getFrame(f"obj{box_num}").setPosition(
+                goal.getPosition()).setQuaternion(goal.getQuaternion())
+        keyframes = updated
 
     return C, keyframes
 
@@ -9123,19 +9311,20 @@ def carrier_openarm_model_paths(openarm_dir=None):
     return carrier, arms
 
 
-def make_carrier_openarm_scene(openarm_dir=None, *, num_carriers=1, carrier_spacing=1.8):
+def make_carrier_openarm_scene(openarm_dir=None, *, num_carriers=1, carrier_spacing=1.8, sharp_boxes=False):
     if num_carriers not in (1, 2):
         raise ValueError('num_carriers must be 1 or 2')
     if not np.isfinite(carrier_spacing) or carrier_spacing <= 0:
         raise ValueError('carrier_spacing must be positive and finite')
     carrier, arms = carrier_openarm_model_paths(openarm_dir)
+    box_shape = ry.ST.box if sharp_boxes else ry.ST.ssBox
     C = ry.Config()
     C.addFrame('floor').setShape(ry.ST.box, [4+(num_carriers-1)*carrier_spacing,4,.08]).setPosition([(num_carriers-1)*carrier_spacing/2,0,-.06]).setColor([.85,.85,.85]).setContact(1)
     for index in range(num_carriers):
         x = index*carrier_spacing
         rotation = [1,0,0,0] if index == 0 else [0,0,0,1]
         suffix = '' if index == 0 else f'_{index+1}'
-        C.addFrame('pedestal'+suffix).setShape(ry.ST.ssBox, [.38,.38,.4,.02]).setPosition([x,0,.2]).setColor([.22,.25,.28]).setContact(1)
+        C.addFrame('pedestal'+suffix).setShape(box_shape, [.38,.38,.4,.02]).setPosition([x,0,.2]).setColor([.22,.25,.28]).setContact(1)
         for side_index, side in enumerate(('left', 'right')):
             prefix = f'a{2*index+side_index+1}_'
             C.addFile(str(carrier), namePrefix=prefix).setPosition([x,0,.5]).setQuaternion(rotation)
@@ -9153,8 +9342,8 @@ def make_carrier_openarm_scene(openarm_dir=None, *, num_carriers=1, carrier_spac
             mount.setRelativePosition([0, SHOULDER_HALF_SPACING if side == 'left' else -SHOULDER_HALF_SPACING, SHOULDER_HEIGHT])
             C.addFile(str(arms/f'{side}_openarm.g'), namePrefix=prefix).setParent(mount)
         body_name = f'a{2*index+1}_body'
-        C.addFrame('torso'+suffix, body_name).setShape(ry.ST.ssBox,TORSO_SIZE+[.025]).setRelativePosition([0,0,TORSO_SIZE[2]/2]).setColor([.25,.28,.32]).setContact(1)
-        C.addFrame('chest_panel'+suffix, body_name).setShape(ry.ST.ssBox,[.012,.20,.19,.005]).setRelativePosition([TORSO_SIZE[0]/2+.006,0,.16]).setColor([.42,.46,.50]).setContact(1)
+        C.addFrame('torso'+suffix, body_name).setShape(box_shape,TORSO_SIZE+[.025]).setRelativePosition([0,0,TORSO_SIZE[2]/2]).setColor([.25,.28,.32]).setContact(1)
+        C.addFrame('chest_panel'+suffix, body_name).setShape(box_shape,[.012,.20,.19,.005]).setRelativePosition([TORSO_SIZE[0]/2+.006,0,.16]).setColor([.42,.46,.50]).setContact(1)
         C.addFrame('carrier_adapter'+suffix, body_name).setShape(ry.ST.capsule,[CARRIER_BACK_STANDOFF-.06,.03]).setRelativePosition([-TORSO_SIZE[0]/2-CARRIER_BACK_STANDOFF/2,0,TORSO_SIZE[2]/2]).setRelativeQuaternion([np.sqrt(.5),0,np.sqrt(.5),0]).setColor([.32,.35,.38]).setContact(-3)
     return C
 
@@ -9172,10 +9361,11 @@ def shared_carrier_matrix(num_carriers=1):
 
 
 def add_carrier_sorting_objects(C, layout='around', *, boxes_per_stack=4, scatter_seed=7,
-                                num_carriers=1, carrier_spacing=1.8):
+                                num_carriers=1, carrier_spacing=1.8, sharp_boxes=False):
     """Build the sorting scene and return the arm assignment for each object."""
     if num_carriers not in (1, 2):
         raise ValueError('num_carriers must be 1 or 2')
+    box_shape = ry.ST.box if sharp_boxes else ry.ST.ssBox
     # Separate the two copies of the objects laterally, on one shared table.
     # The carriers themselves face each other, without a separating wall.
     lane_offset = .36 if num_carriers == 2 else 0.
@@ -9183,7 +9373,7 @@ def add_carrier_sorting_objects(C, layout='around', *, boxes_per_stack=4, scatte
         if layout not in ('around', 'front', 'clutter', 'scattered', 'stacks'):
             raise ValueError(f'Unknown sorting layout: {layout}')
         width = (1.5 if layout == 'around' else 1.25)+2*lane_offset
-        C.addFrame('front_table').setShape(ry.ST.ssBox,[.90,width,.08,.01]).setPosition([carrier_spacing/2,0,1.1]).setColor([.65,.61,.54]).setContact(1)
+        C.addFrame('front_table').setShape(box_shape,[.90,width,.08,.01]).setPosition([carrier_spacing/2,0,1.1]).setColor([.65,.61,.54]).setContact(1)
         for index in range(2):
             suffix = '' if index == 0 else '_2'
             sign = 1 if index == 0 else -1
@@ -9191,17 +9381,17 @@ def add_carrier_sorting_objects(C, layout='around', *, boxes_per_stack=4, scatte
             source_x = .85 if layout == 'around' else (.70 if layout == 'front' else .90)
             C.addFrame('source_table'+suffix, 'front_table').setPosition([index*carrier_spacing+sign*source_x,0,1.1]).setQuaternion(rotation)
             if layout == 'around':
-                C.addFrame('destination_table'+suffix).setShape(ry.ST.ssBox,[.65,1.5,.08,.01]).setPosition([index*carrier_spacing-sign*.85,sign*lane_offset,1.1]).setQuaternion(rotation).setColor([.65,.61,.54]).setContact(1)
+                C.addFrame('destination_table'+suffix).setShape(box_shape,[.65,1.5,.08,.01]).setPosition([index*carrier_spacing-sign*.85,sign*lane_offset,1.1]).setQuaternion(rotation).setColor([.65,.61,.54]).setContact(1)
             else:
                 target_x = 1.05 if layout == 'front' else .90
                 C.addFrame('destination_table'+suffix, 'front_table').setPosition([index*carrier_spacing+sign*target_x,0,1.1]).setQuaternion(rotation)
         lane = .42 if layout == 'around' else .26
     elif layout == 'around':
         for name, x in (('source_table', .85), ('destination_table', -.85)):
-            C.addFrame(name).setShape(ry.ST.ssBox,[.65,1.5,.08,.01]).setPosition([x,0,1.1]).setColor([.65,.61,.54]).setContact(1)
+            C.addFrame(name).setShape(box_shape,[.65,1.5,.08,.01]).setPosition([x,0,1.1]).setColor([.65,.61,.54]).setContact(1)
         lane = .42
     elif layout in ('front', 'clutter', 'scattered', 'stacks'):
-        C.addFrame('front_table').setShape(ry.ST.ssBox,[.90,1.25,.08,.01]).setPosition([.90,0,1.1]).setColor([.65,.61,.54]).setContact(1)
+        C.addFrame('front_table').setShape(box_shape,[.90,1.25,.08,.01]).setPosition([.90,0,1.1]).setColor([.65,.61,.54]).setContact(1)
         # Stable named anchors preserve the same manipulation task machinery.
         C.addFrame('source_table', 'front_table').setRelativePosition([-.20 if layout == 'front' else 0,0,0])
         C.addFrame('destination_table', 'front_table').setRelativePosition([.15 if layout == 'front' else 0,0,0])
