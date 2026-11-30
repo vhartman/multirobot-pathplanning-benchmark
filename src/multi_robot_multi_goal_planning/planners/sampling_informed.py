@@ -12,6 +12,7 @@ from multi_robot_multi_goal_planning.problems.planning_env import (
 )
 from multi_robot_multi_goal_planning.problems.core.configuration import (
     Configuration, NpConfiguration, _batch_config_cost_impl)
+from multi_robot_multi_goal_planning.problems.core.goals import GoalSet
 from multi_robot_multi_goal_planning.problems.costs.joint_space import JointSpaceLength
 from multi_robot_multi_goal_planning.problems.constraint_set import ConstraintProvider
 from .sampling_bounded_phs import PreparedBoundedPHS, joint_bounds
@@ -170,37 +171,39 @@ class InformedSampling:
 
     def get_inbetween_modes(self, start_mode: Mode, end_mode: Mode) -> List[Mode]:
         """
-        Find all possible paths from start_mode to end_mode.
-
-        Args:
-            start_mode (Mode): The starting mode object
-            end_mode (Mode): The ending mode object
-
-        Returns:
-            Modes on paths between the endpoints, sorted by mode id.
+        Find all modes lying on any path from start_mode to end_mode in O(V + E).
         """
-        open_paths = [[start_mode]]
-
-        in_between_modes = set()
-        in_between_modes.add(start_mode)
-        in_between_modes.add(end_mode)
-
-        while open_paths:
-            p = open_paths.pop()
-            last_mode = p[-1]
-
-            if last_mode == end_mode:
-                for m in p:
-                    in_between_modes.add(m)
+        # Forward traversal from start_mode (do not expand past end_mode, matching path termination).
+        by_id = {start_mode.id: start_mode}
+        rev = {}
+        stack = [start_mode]
+        end_ids = []
+        while stack:
+            cur = stack.pop()
+            if cur == end_mode:
+                end_ids.append(cur.id)
                 continue
+            if cur.next_modes:
+                for nxt in cur.next_modes:
+                    nid = nxt.id
+                    rev.setdefault(nid, []).append(cur.id)
+                    if nid not in by_id:
+                        by_id[nid] = nxt
+                        stack.append(nxt)
 
-            if last_mode.next_modes:
-                for mode in last_mode.next_modes:
-                    new_path = p.copy()
-                    new_path.append(mode)
-                    open_paths.append(new_path)
+        in_between = {start_mode, end_mode}
+        if end_ids:
+            visited = set(end_ids)
+            bstack = list(end_ids)
+            while bstack:
+                cid = bstack.pop()
+                in_between.add(by_id[cid])
+                for pid in rev.get(cid, ()):
+                    if pid not in visited:
+                        visited.add(pid)
+                        bstack.append(pid)
 
-        return list(sorted(in_between_modes, key=lambda m: m.id))
+        return sorted(in_between, key=lambda m: m.id)
 
     def _cached_inbetween_modes(self, start_mode: Mode, end_mode: Mode) -> List[Mode]:
         """get_inbetween_modes(start_mode, end_mode), reused across calls while the mode tree has not grown.
@@ -445,7 +448,9 @@ class InformedSampling:
             if interval is not None:
                 return interval  # otherwise (mode not on the path, or no slack): the rule below
         if not transitions and self._requested_mode is not None:
-            return self._select_interval_for_mode(path, prefix, self._requested_mode)
+            return self._select_interval_for_mode(path, prefix, self._requested_mode, transitions=False)
+        if transitions and self.mode_aware_intervals and self._transition_mode is not None:
+            return self._select_interval_for_mode(path, prefix, self._transition_mode, transitions=True)
         max_attempts = (MAX_TRANSITION_INTERVAL_ATTEMPTS if transitions
                         else MAX_CONFIGURATION_INTERVAL_ATTEMPTS)
         for _ in range(max_attempts):
@@ -515,8 +520,8 @@ class InformedSampling:
                 return i, j
         return None
 
-    def _select_interval_for_mode(self, path, prefix, mode):
-        """A configuration interval whose in-between modes contain `mode`.
+    def _select_interval_for_mode(self, path, prefix, mode, transitions=False):
+        """An interval whose in-between modes contain `mode` (cross-mode when transitions=True).
 
         _select_interval draws index pairs blindly and generate_samples rejects those whose in-between modes do not
         contain the requested mode (most of them: on a path with K mode segments about 2 / K pass). Here the pair
@@ -529,12 +534,14 @@ class InformedSampling:
         over the same set, with tables of size (segments)^2.
         """
         first = self._segment_first_indices(path)
-        I, J, cumulative = self._mode_segment_pairs(mode)
+        I, J, cumulative = self._mode_segment_pairs(mode, transitions=transitions)
         if not len(cumulative):
-            return None  # no interval contains the mode: generate_samples stops, as after exhausted attempts
+            return None  # no interval contains the mode: caller stops, as after exhausted attempts
         lower_bound = self.env.cost.lower_bound
+        max_attempts = (MAX_TRANSITION_INTERVAL_ATTEMPTS if transitions
+                        else MAX_CONFIGURATION_INTERVAL_ATTEMPTS)
         tests = redraws = 0
-        while tests < MAX_CONFIGURATION_INTERVAL_ATTEMPTS and redraws < 20 * MAX_CONFIGURATION_INTERVAL_ATTEMPTS:
+        while tests < max_attempts and redraws < 20 * max_attempts:
             k = min(int(np.searchsorted(cumulative, random.random() * cumulative[-1], side="right")),
                     len(cumulative) - 1)
             i, j = int(I[k]), int(J[k])
@@ -574,16 +581,25 @@ class InformedSampling:
             self._segment_pairs = {}
         return self._segment_first
 
-    def _mode_segment_pairs(self, mode):
+    def _mode_segment_pairs(self, mode, transitions=False):
         """Segment pairs (i <= j) whose in-between modes contain `mode`, with their cumulative index-pair counts."""
-        table = self._segment_pairs.get(mode.id)
+        key = (mode.id, transitions)
+        table = self._segment_pairs.get(key)
         if table is None:
             contains = self._contains_table(self._segment_modes, mode)
+            if transitions:
+                seg_modes = self._segment_modes
+                contains = contains.copy()
+                for i in range(len(seg_modes)):
+                    contains[i, i] = False
+                    for j in range(i + 1, len(seg_modes)):
+                        if contains[i, j] and (seg_modes[i] == seg_modes[j] or seg_modes[j] == mode):
+                            contains[i, j] = False
             n = np.diff(self._segment_first)
             I, J = np.nonzero(contains)
             weight = np.where(I == J, n[I] * (n[I] - 1) // 2, n[I] * n[J]).astype(np.float64)
             keep = weight > 0
-            table = self._segment_pairs[mode.id] = (I[keep], J[keep], np.cumsum(weight[keep]))
+            table = self._segment_pairs[key] = (I[keep], J[keep], np.cumsum(weight[keep]))
         return table
 
     def _contains_table(self, seg_modes, mode):
@@ -606,15 +622,20 @@ class InformedSampling:
         return contains
 
     def _inbetween_contains(self, start_mode, end_mode, mode):
-        """`mode in get_inbetween_modes(start_mode, end_mode)`, with Mode.__eq__ semantics, via a hash prefilter."""
+        """`mode in get_inbetween_modes(start_mode, end_mode)`, with Mode.__eq__ semantics, via O(1) prefilter."""
         key = start_mode.id, end_mode.id
-        hashes = self._inbetween_hashes.get(key)
-        if hashes is None:
-            hashes = self._inbetween_hashes[key] = frozenset(
-                hash(m) for m in self._cached_inbetween_modes(start_mode, end_mode))
+        entry = self._inbetween_hashes.get(key)
+        if entry is None:
+            modes = self._cached_inbetween_modes(start_mode, end_mode)
+            entry = self._inbetween_hashes[key] = (
+                frozenset(hash(m) for m in modes),
+                frozenset(m.id for m in modes),
+            )
+        hashes, ids = entry
+        if mode.id in ids:
+            return True
         if hash(mode) not in hashes:
-            # Mode.__eq__ is id equality or (equal task ids and equal hashes); neither holds without a hash match
-            return any(m.id == mode.id for m in self._cached_inbetween_modes(start_mode, end_mode))
+            return False
         return mode in self._cached_inbetween_modes(start_mode, end_mode)
 
     def _interval_mode(self, reached_modes, path, start, end, cache, requested_mode=None):
@@ -669,9 +690,14 @@ class InformedSampling:
         if key in self._setup_cache:
             value = self._setup_cache.pop(key)
             self._setup_cache[key] = value
-            return deepcopy(value) if stateful else value
+            if not stateful:
+                return value
+            return value.clone() if hasattr(value, "clone") else deepcopy(value)
         value = create()
-        self._setup_cache[key] = deepcopy(value) if stateful else value
+        self._setup_cache[key] = (
+            (value.clone() if hasattr(value, "clone") else deepcopy(value))
+            if stateful else value
+        )
         if len(self._setup_cache) > 64:
             self._setup_cache.popitem(last=False)
         return value
@@ -681,15 +707,16 @@ class InformedSampling:
                 self.env.start_pos._array_slice.tobytes(),
                 self.lower.tobytes(), self.upper.tobytes())
 
-    def _prepare_proposal(self, endpoints, budget, mode, direct):
+    def _prepare_proposal(self, endpoints, budget, mode, direct, seed_q=None):
         if not direct or self.cost_settings is None:
             return None
+        active = self.constraint_provider.for_mode(mode)
         if self.affine_sampling:
-            affine = self._prepare_affine_proposal(
-                endpoints, budget, self.constraint_provider.for_mode(mode))
+            affine = self._prepare_affine_proposal(endpoints, budget, active, seed_q=seed_q)
             if affine is not None:
                 return affine
-        if self.proposal == "hit_and_run" and not self.constraint_provider.for_mode(mode).constraints:
+        has_affine = bool(active.eq_aff or active.ineq_aff)
+        if self.proposal == "hit_and_run" and not has_affine:
             if np.random.random() >= 0.1:
                 try:
                     return JointCostSampler(self.env, endpoints, budget,
@@ -715,15 +742,21 @@ class InformedSampling:
                 return []
         return proposals
 
-    def _prepare_affine_proposal(self, endpoints, budget, active, fixed=None):
+    def _prepare_affine_proposal(self, endpoints, budget, active, fixed=None, seed_q=None):
+        has_affine = bool(active.eq_aff or active.ineq_aff)
         if (self.local_share > 0 and fixed and self.affine_sampling and self.cost_settings is not None
-                and not active.constraints and not active.has_nonlinear):
+                and not has_affine):
             return self._prepare_pinned_proposal(endpoints, budget, active, fixed)
-        if (not self.affine_sampling or self.cost_settings is None
-                or not active.constraints or active.has_nonlinear):
+        if not self.affine_sampling or self.cost_settings is None or not has_affine:
             return None
         walk = self.proposal == "hit_and_run" and np.random.random() >= 0.1
         fixed = fixed or {}
+        if walk and seed_q is not None:
+            try:
+                return self._make_affine_proposal(
+                    endpoints, budget, active, fixed, walk, seed_q=seed_q)
+            except (ValueError, np.linalg.LinAlgError):
+                pass
         # Constraint sets are immutable; provider.clear() supplies new identities.
         key = ("affine", active, tuple(fixed.items()), self.walk_steps, walk,
                self._proposal_geometry_key(endpoints, budget))
@@ -751,16 +784,19 @@ class InformedSampling:
         a, b = np.array(endpoints, dtype=float, copy=True)
         if budget - joint_cost(seed, a, b, slices, *self.cost_settings) <= LOCAL_INTERVAL_MIN_SLACK * budget:
             return []
+        key = ("pinned", tuple(fixed.items()), self.walk_steps,
+               self._proposal_geometry_key(endpoints, budget))
         try:
-            sampler = self._make_affine_proposal(endpoints, budget, active, fixed, True, reuse=True)
-        except (ValueError, np.linalg.LinAlgError):
+            return self._reuse_setup(
+                key,
+                lambda: JointCostSampler.from_pinned(
+                    self.env, endpoints, budget, self.cost_settings, fixed, seed,
+                    steps=self.walk_steps, warmup_sweeps=2,
+                ),
+                stateful=True,
+            )
+        except ValueError:
             return None
-        if sampler.use_walk and sampler.z is None:
-            z = sampler.basis.T @ (seed - sampler.origin)
-            if np.all(sampler.G @ z < sampler.h):
-                sampler.z = z
-                sampler.sample(int(np.ceil(sampler.warmup_sweeps * len(z) / sampler.steps)))  # mix; discarded
-        return sampler
 
     def _pinned_seed(self, endpoints, fixed):
         """The cheapest configuration between the interval's ends that has the pinned coordinates at the goal.
@@ -792,7 +828,7 @@ class InformedSampling:
         seed[idx] = goal
         return seed
 
-    def _make_affine_proposal(self, endpoints, budget, active, fixed, walk, reuse=None):
+    def _make_affine_proposal(self, endpoints, budget, active, fixed, walk, reuse=None, seed_q=None):
         setup = None
         if self.reuse_affine_geometry if reuse is None else reuse:
             key = (active, tuple(fixed.items()))
@@ -805,8 +841,10 @@ class InformedSampling:
                 if len(self._affine_geometry) > 64:
                     self._affine_geometry.popitem(last=False)
             setup = self._affine_geometry[key]
+        warmup = 2 if seed_q is not None else None
         return AffineInformedSampler(self.env, active, fixed, endpoints, budget,
-                                     self.cost_settings, self.walk_steps, walk, setup=setup)
+                                     self.cost_settings, self.walk_steps, walk,
+                                     setup=setup, seed_q=seed_q, warmup_sweeps=warmup)
 
     def _draw_candidates(self, proposal, count):
         if proposal is None:
@@ -819,6 +857,38 @@ class InformedSampling:
         parts = [p.sample(count, max_draws=4 * count)[0] for p in proposal]
         accepted = min(part.shape[1] for part in parts)
         return np.concatenate([part[:, :accepted] for part in parts], axis=0).T
+
+    def _draw_nonlinear_informed_candidates(
+        self, proposal, count, path, start, end, mode, endpoints, budget
+    ):
+        """Mix chord-biased perturbations of on-manifold path vertices with ambient informed draws."""
+        interior = [
+            (k, path[k].q.state())
+            for k in range(start + 1, end)
+            if path[k].mode == mode
+        ]
+        if not interior or count < 2:
+            return self._draw_candidates(proposal, count)
+        n_local = count // 2
+        n_global = count - n_local
+        a, b = endpoints[0], endpoints[1]
+        straight = float(self.env.cost.lower_bound(path[start].q, path[end].q))
+        slack = max(0.0, float(budget) - straight)
+        sigma = min(0.25, max(0.02, 0.25 * slack))
+        span = float(end - start)
+        dim = len(a)
+        local_rows = np.empty((n_local, dim), dtype=float)
+        for idx_i in range(n_local):
+            k, q_k = interior[random.randrange(len(interior))]
+            u = (k - start) / span
+            q_chord = (1.0 - u) * a + u * b
+            alpha = np.random.uniform(0.15, 0.75)
+            prop = (1.0 - alpha) * q_k + alpha * q_chord + np.random.normal(0.0, sigma, dim)
+            local_rows[idx_i] = np.clip(prop, self.lower, self.upper)
+        global_rows = self._draw_candidates(proposal, n_global)
+        if len(global_rows) == 0:
+            return local_rows
+        return np.vstack((local_rows, global_rows))
 
     def _path_costs(self, path):
         """(edge costs, prefix sums) of the path, computed once per path object instead of on every call."""
@@ -865,27 +935,69 @@ class InformedSampling:
                 continue
             endpoints = np.array([path[start].q.state(), path[end].q.state()])
             budget = prefix[end] - prefix[start]
-            proposal = self._prepare_proposal(endpoints, budget, mode, try_direct_sampling)
+            active = self.constraint_provider.for_mode(mode) if project_candidate is not None else None
+            is_nl = active is not None and active.has_nonlinear
+            interior = (
+                [(k, path[k].q.state()) for k in range(start + 1, end) if path[k].mode == mode]
+                if (active is not None and (active.eq_aff or active.ineq_aff))
+                else []
+            )
+            seed_q = interior[len(interior) // 2][1] if interior else None
+            proposal = self._prepare_proposal(
+                endpoints, budget, mode, try_direct_sampling, seed_q=seed_q
+            )
+            needs_project = (
+                project_candidate is not None
+                and active is not None
+                and (
+                    is_nl
+                    or (bool(active.constraints) and not isinstance(proposal, AffineInformedSampler))
+                )
+            )
             found = False
             for offset in range(0, max_attempts_per_sample, self.proposal_batch_size):
                 count = min(self.proposal_batch_size, max_attempts_per_sample - offset)
                 if should_stop is not None and should_stop():
                     return samples
-                rows = self._draw_candidates(proposal, count)
-                if project_candidate is not None:
-                    rows = self._project_candidates(rows, lambda q: project_candidate(q, mode))
-                for row in self._filter_by_bounds_and_cost(rows, endpoints, budget):
-                    q = self.env.start_pos.from_flat(row.copy())
-                    state = State(q, mode)
-                    if (self.include_lb
-                            and not self.can_improve(state, path, start, end, segment_costs, g)):
-                        continue
-                    if not self.env.is_collision_free(q, mode):
-                        continue
-                    samples.append(state)
-                    found = True
-                    if len(samples) == sample_limit:
-                        return samples
+                if needs_project and is_nl:
+                    rows = self._draw_nonlinear_informed_candidates(
+                        proposal, count, path, start, end, mode, endpoints, budget
+                    )
+                else:
+                    rows = self._draw_candidates(proposal, count)
+                if needs_project:
+                    for row in rows:
+                        if should_stop is not None and should_stop():
+                            return samples
+                        q = project_candidate(self.env.start_pos.from_flat(row.copy()), mode)
+                        if q is None:
+                            continue
+                        if not len(self._filter_by_bounds_and_cost(
+                                q.state().reshape(1, -1), endpoints, budget)):
+                            continue
+                        state = State(q, mode)
+                        if (self.include_lb
+                                and not self.can_improve(state, path, start, end, segment_costs, g)):
+                            continue
+                        if not self.env.is_collision_free(q, mode):
+                            continue
+                        samples.append(state)
+                        found = True
+                        if len(samples) == sample_limit:
+                            return samples
+                else:
+                    for row in self._filter_by_bounds_and_cost(rows, endpoints, budget):
+                        q = self.env.start_pos.from_flat(row.copy())
+                        state = State(q, mode)
+                        if (self.include_lb
+                                and not self.can_improve(state, path, start, end, segment_costs, g)):
+                            continue
+                        if not self.env.is_collision_free(q, mode):
+                            continue
+                        samples.append(state)
+                        found = True
+                        if len(samples) == sample_limit:
+                            return samples
                 if found:
                     break
         # Visualize graph samples per robot (first two or three coordinates).
@@ -909,6 +1021,7 @@ class InformedSampling:
         max_attempts_per_sample: int = 100, g=None,
         requested_mode: Optional[Mode] = None, seed: Optional[int] = None,
         *, max_samples: Optional[int] = None, project_transition=None, should_stop=None,
+        validate_successor=None,
     ) -> List[Tuple[Configuration, Mode, List[Mode]]]:
         """Return (configuration, mode, successor modes) transition samples.
 
@@ -944,57 +1057,141 @@ class InformedSampling:
                 continue
             next_ids = random.choice(combinations)
             task = self.env.get_active_task(mode, next_ids)
-            goal = np.asarray(task.goal.sample(mode)).reshape(-1)
             indices = np.concatenate([self.env.robot_idx[r] for r in task.robots]).astype(int)
-            if (not np.all(np.isfinite(goal)) or np.any(goal < self.lower[indices])
-                    or np.any(goal > self.upper[indices])):
-                continue
             endpoints = np.array([path[start].q.state(), path[end].q.state()])
             budget = prefix[end] - prefix[start]
-            if (project_transition is None
-                    and type(self.env.cost).batch_lower_bound is JointSpaceLength.batch_lower_bound):
-                # Every candidate has the goal at `indices`. Its lower bound to an endpoint is at least that of
-                # the endpoint with only those coordinates moved to the goal (the bound does not decrease when a
-                # robot moves further). If these two legs already use up the budget, no candidate passes the cost
-                # filter: skip the interval instead of drawing max_attempts_per_sample candidates for nothing.
-                pinned = endpoints.copy()
-                pinned[:, indices] = goal
-                if (self.env.cost.lower_bound(path[start].q, self.env.start_pos.from_flat(pinned[0]))
-                        + self.env.cost.lower_bound(self.env.start_pos.from_flat(pinned[1]), path[end].q)
-                        >= budget):
+            check_pinned_lb = (
+                type(self.env.cost).batch_lower_bound is JointSpaceLength.batch_lower_bound
+            )
+
+            def _goal_feasible(goal_vec):
+                if (not np.all(np.isfinite(goal_vec))
+                        or np.any(goal_vec < self.lower[indices])
+                        or np.any(goal_vec > self.upper[indices])):
+                    return False
+                if check_pinned_lb:
+                    # Every candidate has the goal at `indices` (project_transition preserves
+                    # pinned task.robots coordinates). Moving only those coordinates gives a
+                    # lower bound on any candidate's cost between the interval's endpoints.
+                    pinned = endpoints.copy()
+                    pinned[:, indices] = goal_vec
+                    if (self.env.cost.lower_bound(path[start].q, self.env.start_pos.from_flat(pinned[0]))
+                            + self.env.cost.lower_bound(self.env.start_pos.from_flat(pinned[1]), path[end].q)
+                            >= budget):
+                        return False
+                return True
+
+            if isinstance(task.goal, GoalSet) and len(task.goal.goals) > 0:
+                feasible_goals = [
+                    g_vec for g_raw in task.goal.goals
+                    if _goal_feasible(g_vec := np.asarray(g_raw, dtype=float).reshape(-1))
+                ]
+                if not feasible_goals:
                     continue
+                goal = random.choice(feasible_goals)
+            else:
+                goal = np.asarray(task.goal.sample(mode)).reshape(-1)
+                if not _goal_feasible(goal):
+                    continue
+            active = self.constraint_provider.for_transition(mode, next_ids)
+            fixed_map = dict(zip(indices, goal))
+            trans_anchors = []
+            if active.has_nonlinear or active.eq_aff or active.ineq_aff:
+                target_ids = tuple(next_ids)
+                for k in range(start, min(end, len(path) - 1)):
+                    if (path[k].mode == mode and path[k + 1].mode != mode
+                            and tuple(path[k + 1].mode.task_ids) == target_ids):
+                        q_k = path[k].q.state()
+                        if np.allclose(q_k[indices], goal, atol=1e-7):
+                            trans_anchors.append(q_k)
+            seed_q = trans_anchors[0] if trans_anchors else None
             proposal = None
             if self.affine_sampling and self.cost_settings is not None:
-                active = self.constraint_provider.for_transition(mode, next_ids)
                 proposal = self._prepare_affine_proposal(
-                    endpoints, budget, active, dict(zip(indices, goal)))
+                    endpoints, budget, active, fixed_map, seed_q=seed_q
+                )
             if (proposal is None and self.informed_transitions
-                    and not self.constraint_provider.for_transition(mode, next_ids).constraints):
+                    and not (active.eq_aff or active.ineq_aff)):
                 proposal = self._prepare_proposal(endpoints, budget, mode, True)
+            nl_anchors = trans_anchors if (project_transition is not None and active.has_nonlinear) else []
+            pinned_target = self._pinned_seed(endpoints, fixed_map) if nl_anchors else None
             found = False
             for offset in range(0, max_attempts_per_sample, self.proposal_batch_size):
                 count = min(self.proposal_batch_size, max_attempts_per_sample - offset)
                 if should_stop is not None and should_stop():
                     return transitions
-                rows = self._draw_candidates(proposal, count)
+                if nl_anchors and count >= 2:
+                    n_local = count // 2
+                    n_global = count - n_local
+                    straight = float(self.env.cost.lower_bound(path[start].q, path[end].q))
+                    sigma = min(0.25, max(0.02, 0.25 * max(0.0, float(budget) - straight)))
+                    local_rows = np.empty((n_local, len(self.lower)), dtype=float)
+                    for idx_i in range(n_local):
+                        q_k = nl_anchors[random.randrange(len(nl_anchors))]
+                        alpha = np.random.uniform(0.10, 0.50)
+                        prop = (
+                            (1.0 - alpha) * q_k
+                            + alpha * pinned_target
+                            + np.random.normal(0.0, sigma, len(self.lower))
+                        )
+                        local_rows[idx_i] = np.clip(prop, self.lower, self.upper)
+                    global_rows = self._draw_candidates(proposal, n_global)
+                    rows = (
+                        np.vstack((local_rows, global_rows))
+                        if len(global_rows)
+                        else local_rows
+                    )
+                else:
+                    rows = self._draw_candidates(proposal, count)
                 rows[:, indices] = goal
                 if project_transition is not None:
-                    rows = self._project_candidates(
-                        rows, lambda q: project_transition(q, mode, next_ids, task))
-                for row in self._filter_by_bounds_and_cost(rows, endpoints, budget):
-                    q = self.env.start_pos.from_flat(row.copy())
-                    if not self.env.is_collision_free(q, mode):
-                        continue
-                    next_modes = self.env.get_next_modes(q, mode)
-                    improving = [m for m in next_modes if not self.include_lb
-                                 or self.can_transition_improve((q, mode, m), path, start, end, g)]
-                    if not improving:
-                        continue
-                    transitions.append((q, mode, improving))
-                    if len(transitions) == sample_limit:
-                        return transitions
-                    found = True
-                    break
+                    for row in rows:
+                        if should_stop is not None and should_stop():
+                            return transitions
+                        q = project_transition(
+                            self.env.start_pos.from_flat(row.copy()), mode, next_ids, task)
+                        if q is None:
+                            continue
+                        if not len(self._filter_by_bounds_and_cost(
+                                q.state().reshape(1, -1), endpoints, budget)):
+                            continue
+                        if not self.env.is_collision_free(q, mode):
+                            continue
+                        next_modes = self.env.get_next_modes(q, mode)
+                        if validate_successor is not None and next_ids and not any(
+                            tuple(m.task_ids) == tuple(next_ids) and validate_successor(q, m)
+                            for m in next_modes
+                        ):
+                            continue
+                        improving = [m for m in next_modes if not self.include_lb
+                                     or self.can_transition_improve((q, mode, m), path, start, end, g)]
+                        if not improving:
+                            continue
+                        transitions.append((q, mode, improving))
+                        if len(transitions) == sample_limit:
+                            return transitions
+                        found = True
+                        break
+                else:
+                    for row in self._filter_by_bounds_and_cost(rows, endpoints, budget):
+                        q = self.env.start_pos.from_flat(row.copy())
+                        if not self.env.is_collision_free(q, mode):
+                            continue
+                        next_modes = self.env.get_next_modes(q, mode)
+                        if validate_successor is not None and next_ids and not any(
+                            tuple(m.task_ids) == tuple(next_ids) and validate_successor(q, m)
+                            for m in next_modes
+                        ):
+                            continue
+                        improving = [m for m in next_modes if not self.include_lb
+                                     or self.can_transition_improve((q, mode, m), path, start, end, g)]
+                        if not improving:
+                            continue
+                        transitions.append((q, mode, improving))
+                        if len(transitions) == sample_limit:
+                            return transitions
+                        found = True
+                        break
                 if found:
                     break
         return transitions

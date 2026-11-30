@@ -5,6 +5,7 @@ hit-and-run: uniform is its stationary distribution, not a finite-chain guarante
 Collision rejection must not roll back the walk.
 """
 
+from copy import copy
 import numpy as np
 from scipy.optimize import linprog
 from scipy.spatial import ConvexHull, HalfspaceIntersection, QhullError
@@ -141,6 +142,12 @@ class _PolytopeComponent:
             z = self.z
         return self.system.origin + self.system.Z @ z
 
+    def clone(self):
+        copied = copy(self)
+        if hasattr(self, "z"):
+            copied.z = self.z.copy()
+        return copied
+
 
 class AffinePolytopeSampler:
     """Independent constraint components, each sampled in its equality nullspace.
@@ -240,3 +247,9 @@ class AffinePolytopeSampler:
                 return None
             result[indices] = x
         return result
+
+    def clone(self):
+        copied = copy(self)
+        if not self._scalar_product:
+            copied.parts = [(indices, component.clone()) for indices, component in self.parts]
+        return copied

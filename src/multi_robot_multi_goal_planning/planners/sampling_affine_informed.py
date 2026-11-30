@@ -5,6 +5,7 @@ Finite walks are correlated and initialization-biased; collisions are checked
 by the caller and never roll back a walk.
 """
 
+from copy import copy
 import numpy as np
 from numba import njit
 
@@ -44,16 +45,20 @@ def affine_cost_walk(z, origin, basis, G, h, a, b, slices, budget,
                      directions, uniforms, steps, euclidean, maximum):
     z = z.copy()
     output = np.empty((len(directions) // steps, len(origin)))
-    for step, direction in enumerate(directions):
+    for step in range(len(directions)):
+        direction = directions[step]
         x = origin + basis @ z
         dx = basis @ direction
         slopes, slack = G @ direction, h - G @ z
         lo, hi = -np.inf, np.inf
         for row in range(len(h)):
+            s_val = slack[row]
+            if s_val < 0.0 and s_val >= -1e-9:
+                s_val = 0.0
             if slopes[row] > 0:
-                hi = min(hi, slack[row] / slopes[row])
+                hi = min(hi, s_val / slopes[row])
             elif slopes[row] < 0:
-                lo = max(lo, slack[row] / slopes[row])
+                lo = max(lo, s_val / slopes[row])
         if np.isfinite(lo) and np.isfinite(hi) and lo <= 0 <= hi:
             # Convex costs intersect each line in a single interval. Keep the
             # feasible side of each bisection, as in the bounds-only walker.
@@ -100,47 +105,62 @@ class AffineInformedSampler:
     warmup_sweeps = 10
 
     def __init__(self, env, active, fixed, endpoints, budget, settings, steps=1, walk=False,
-                 setup=None):
+                 setup=None, seed_q=None, warmup_sweeps=None):
         if isinstance(steps, bool) or not isinstance(steps, int) or steps < 1:
             raise ValueError("Walk steps must be a positive integer")
         self.a, self.b = np.array(endpoints, dtype=float, copy=True)
         self.slices = np.array(env.start_pos._array_slice, dtype=np.int64, order="C", copy=True)
         self.budget, self.settings, self.steps = budget, settings, steps
+        self._warmup_sweeps = self.warmup_sweeps if warmup_sweeps is None else warmup_sweeps
         bounds = informed_coordinate_bounds(endpoints, budget, self.slices, *settings)
         if setup is None:
             affine = active._affine_system(fixed) if fixed else active.affine
             self.system = AffineSystem(
                 affine.dimension, [(affine.A, affine.b)], [(affine.G, affine.h)], bounds)
-            self.polytope = AffinePolytopeSampler(self.system)
+            components = None
         else:
             affine = setup.affine
             self.system = affine.with_bounds(bounds)
-            components = [(indices, part.with_bounds(bounds[:, indices]))
-                          for indices, part in setup.components]
-            self.polytope = AffinePolytopeSampler(self.system, components)
+            components = setup.components
         self.use_walk = walk and self.system.Z.shape[1] > 0
         self.z = None
-        if not self.use_walk:
-            return
-        self.origin = np.ascontiguousarray(self.system.origin)
-        self.basis = np.ascontiguousarray(self.system.Z)
-        G = self.system.G @ self.basis
-        h = self.system.h - self.system.G @ self.origin
-        norms = np.linalg.norm(G, axis=1)
-        tolerance = (32 * np.finfo(float).eps * affine.dimension
-                     * np.linalg.norm(self.system.G, axis=1))
-        nonconstant = norms > tolerance
-        self.G = np.ascontiguousarray(G[nonconstant] / norms[nonconstant, None])
-        self.h = np.ascontiguousarray(h[nonconstant] / norms[nonconstant])
-        # A fixed metric in the equality tangent space; never adapt it to the
-        # current state, which would change the stationary distribution.
-        weighted = self.basis / (bounds[1] - bounds[0])[:, None]
-        metric = weighted.T @ weighted
-        try:
-            self.transform = np.linalg.solve(np.linalg.cholesky(metric).T,
-                                             np.eye(self.basis.shape[1]))
-        except np.linalg.LinAlgError:
-            self.transform = np.eye(self.basis.shape[1])
+        self.polytope = None
+        self._needs_warmup = False
+        if self.use_walk:
+            self.origin = np.ascontiguousarray(self.system.origin)
+            self.basis = np.ascontiguousarray(self.system.Z)
+            G = self.system.G @ self.basis
+            h = self.system.h - self.system.G @ self.origin
+            norms = np.linalg.norm(G, axis=1)
+            tolerance = (32 * np.finfo(float).eps * affine.dimension
+                         * np.linalg.norm(self.system.G, axis=1))
+            nonconstant = norms > tolerance
+            self.G = np.ascontiguousarray(G[nonconstant] / norms[nonconstant, None])
+            self.h = np.ascontiguousarray(h[nonconstant] / norms[nonconstant])
+            # A fixed metric in the equality tangent space; never adapt it to the
+            # current state, which would change the stationary distribution.
+            weighted = self.basis / (bounds[1] - bounds[0])[:, None]
+            metric = weighted.T @ weighted
+            try:
+                self.transform = np.linalg.solve(np.linalg.cholesky(metric).T,
+                                                 np.eye(self.basis.shape[1]))
+            except np.linalg.LinAlgError:
+                self.transform = np.eye(self.basis.shape[1])
+            if seed_q is not None:
+                seed_arr = np.asarray(seed_q, dtype=float)
+                if (self.system.satisfied(seed_arr)
+                        and joint_cost(seed_arr, self.a, self.b, self.slices, *self.settings) < self.budget):
+                    z0 = self.basis.T @ (seed_arr - self.origin)
+                    if np.all(self.G @ z0 <= self.h + 1e-9):
+                        self.z = z0
+                        self._needs_warmup = True
+                        return
+        if components is None:
+            self.polytope = AffinePolytopeSampler(self.system)
+        else:
+            bounded_components = [(indices, part.with_bounds(bounds[:, indices]))
+                                  for indices, part in components]
+            self.polytope = AffinePolytopeSampler(self.system, bounded_components)
 
     def sample(self, n):
         if isinstance(n, bool) or not isinstance(n, int) or n < 0:
@@ -176,14 +196,24 @@ class AffineInformedSampler:
                         fraction *= .5
             if self.z is None:
                 return rows
-            warmup = int(np.ceil(self.warmup_sweeps * len(self.z) / self.steps))
+            warmup = int(np.ceil(self._warmup_sweeps * len(self.z) / self.steps))
+        elif self._needs_warmup:
+            self._needs_warmup = False
+            warmup = min(40, int(np.ceil(self._warmup_sweeps * len(self.z) / self.steps)))
         count = (n + warmup) * self.steps
         directions = np.ascontiguousarray(
             np.random.normal(size=(count, len(self.z))) @ self.transform.T)
         rows, self.z = affine_cost_walk(
             self.z, self.origin, self.basis, self.G, self.h, self.a, self.b,
-            self.slices, self.budget, directions, np.random.random(count), self.steps, *self.settings)
+            self.slices, self.budget, directions, np.random.random(count),
+            self.steps, *self.settings)
         return rows[warmup:]
+
+    def clone(self):
+        copied = copy(self)
+        copied.z = None if self.z is None else self.z.copy()
+        copied.polytope = None if self.polytope is None else self.polytope.clone()
+        return copied
 
 
 def warm_affine_cost_kernel():
