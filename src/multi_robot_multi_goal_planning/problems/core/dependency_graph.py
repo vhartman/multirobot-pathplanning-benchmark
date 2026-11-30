@@ -10,13 +10,19 @@ class DependencyGraph:
         self.dependencies = {}
         # Store reverse dependencies for efficient lookup
         self.reverse_deps = {}
+        self._all_deps_cache = {}
+        self._build_order_cache = None
 
-        
+    def _invalidate_cache(self):
+        self._all_deps_cache.clear()
+        self._build_order_cache = None
+
     def add_node(self, node):
         """Add a node to the graph if it doesn't exist."""
         if node not in self.dependencies:
             self.dependencies[node] = set()
             self.reverse_deps[node] = set()
+            self._invalidate_cache()
     
     def add_dependency(self, dependent, dependency):
         """Add a dependency: dependent depends on dependency."""
@@ -34,6 +40,7 @@ class DependencyGraph:
             self.dependencies[dependent].remove(dependency)
             self.reverse_deps[dependency].remove(dependent)
             raise ValueError(f"Adding {dependent} -> {dependency} would create a cycle")
+        self._invalidate_cache()
     
     def _has_cycle(self):
         """Check if the graph has any cycles using DFS."""
@@ -64,7 +71,11 @@ class DependencyGraph:
         """Get all dependencies of a node (direct and indirect)."""
         if node not in self.dependencies:
             raise ValueError(f"Node {node} not in graph")
-            
+
+        cached = self._all_deps_cache.get(node)
+        if cached is not None:
+            return cached
+
         all_deps = set()
         def collect_deps(n):
             for dep in self.dependencies[n]:
@@ -73,7 +84,9 @@ class DependencyGraph:
                     collect_deps(dep)
                     
         collect_deps(node)
-        return all_deps
+        frozen = frozenset(all_deps)
+        self._all_deps_cache[node] = frozen
+        return frozen
 
     def get_direct_dependencies(self, node):
         return self.dependencies[node]
@@ -86,6 +99,8 @@ class DependencyGraph:
     
     def get_build_order(self):
         """Return a valid build order (topological sort)."""
+        if self._build_order_cache is not None:
+            return list(self._build_order_cache)
         result = []
         visited = set()
 
@@ -102,6 +117,7 @@ class DependencyGraph:
         for node in self.dependencies:
             dfs(node)
 
+        self._build_order_cache = tuple(result)
         return result  # No need to reverse since order is correct
     
     def get_all_build_orders(self):

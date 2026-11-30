@@ -1339,10 +1339,20 @@ class DependencyGraphMixin(BaseModeLogic):
         return completed_tasks
 
     def get_valid_next_task_combinations(self, m: Mode) -> List[List[int]]:
+        cache = getattr(self, "_next_task_combos_cache", None)
+        if cache is None:
+            cache = {}
+            self._next_task_combos_cache = cache
+        key = tuple(m.task_ids)
+        cached = cache.get(key)
+        if cached is not None:
+            return [list(c) for c in cached]
+
         # construct set of all already done tasks
         done_tasks = self._get_finished_tasks_from_mode(m)
 
         if m.task_ids == self._terminal_task_ids:
+            cache[key] = ()
             return []
 
         mode_task_names = []
@@ -1367,7 +1377,7 @@ class DependencyGraphMixin(BaseModeLogic):
 
                 possible_next_task_ids.append(new_task_ids)
 
-        # print(possible_next_task_ids)
+        cache[key] = tuple(tuple(c) for c in possible_next_task_ids)
         return possible_next_task_ids
 
     def _get_next_task_for_robot(self, current_task_name, robot):
@@ -1559,6 +1569,9 @@ class BaseProblem(ABC):
     """
     Abstract base class for the planning problems.
     """
+
+    # Partial checks must ignore unselected robots and their attachments.
+    supports_partial_collision_checks = False
 
     spec: ProblemSpec
 
@@ -1862,6 +1875,8 @@ class BaseProblem(ABC):
 
             # check whole edge
             for i in idx:
+                if path[i].mode != path[i + 1].mode:
+                    continue
                 q1 = path[i].q
                 q2 = path[i + 1].q
                 mode = path[i].mode
@@ -1878,7 +1893,7 @@ class BaseProblem(ABC):
 
                 # valid_edges += 1
 
-            if not self.is_collision_free(path[-1].q, path[-1].mode):
+            if check_start_and_end and not self.is_collision_free(path[-1].q, path[-1].mode):
                 return False
 
             # print("checked edges in shortcutting: ", valid_edges)
@@ -1975,8 +1990,11 @@ class BaseProblem(ABC):
 
             # print(i)
             # print(next_mode_ids)
-            for task_id in mode.task_ids:
-                task_constraints = self.tasks[task_id].constraints
+            for task_id in dict.fromkeys(mode.task_ids):
+                task = self.tasks[task_id]
+                if not all(mode.task_ids[self.robots.index(r)] == task_id for r in task.robots):
+                    continue
+                task_constraints = task.constraints
                 for c in task_constraints:
                     if not c.is_fulfilled(path[i].q, mode, self):
                         print(f"Constraint violated at index {i}")

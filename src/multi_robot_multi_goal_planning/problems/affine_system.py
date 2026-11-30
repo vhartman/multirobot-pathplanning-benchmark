@@ -10,6 +10,9 @@ class AffineSystem:
         self.dimension = dimension
         self.A, self.b = self._stack(equalities)
         self.G, self.h = self._stack(inequalities)
+        self._G_ineq, self._h_ineq = self.G, self.h
+        self._lower = np.full(dimension, -np.inf)
+        self._upper = np.full(dimension, np.inf)
         self._append_bounds(bounds)
         self._prepare_equalities()
 
@@ -22,6 +25,8 @@ class AffineSystem:
             lower, upper = bounds
             # The environment represents unbounded joints by reversed limits.
             bounded = lower <= upper
+            self._lower = np.maximum(self._lower, np.where(bounded, lower, -np.inf))
+            self._upper = np.minimum(self._upper, np.where(bounded, upper, np.inf))
             eye = np.eye(dimension)
             lo = bounded & np.isfinite(lower)
             hi = bounded & np.isfinite(upper)
@@ -43,6 +48,17 @@ class AffineSystem:
             self.Z = np.eye(dimension)
         self.consistent = bool(np.all(np.abs(self.A @ self.origin - self.b) <= 1e-8))
 
+    def with_equality_rhs(self, rhs):
+        """Reuse equality geometry when only the prescribed values change."""
+        rhs = np.asarray(rhs, dtype=float).reshape(-1)
+        if rhs.shape != self.b.shape or not np.all(np.isfinite(rhs)):
+            raise ValueError("Invalid equality right-hand side")
+        result = copy(self)
+        result.b = rhs.copy()
+        result.origin = self.pinv @ result.b
+        result.consistent = bool(np.all(np.abs(self.A @ result.origin - result.b) <= 1e-8))
+        return result
+
     def with_bounds(self, bounds):
         """Add coordinate bounds without recomputing immutable equality geometry."""
         result = copy(self)
@@ -62,9 +78,15 @@ class AffineSystem:
 
     def satisfied(self, x, tolerance=1e-8):
         x = np.asarray(x, dtype=float).reshape(-1)
-        return bool(x.shape == (self.dimension,) and np.all(np.isfinite(x))
-                    and np.all(np.abs(self.A @ x - self.b) <= tolerance)
-                    and np.all(self.G @ x - self.h <= tolerance))
+        if x.shape != (self.dimension,) or not np.isfinite(x).all():
+            return False
+        if np.any(x < self._lower - tolerance) or np.any(x > self._upper + tolerance):
+            return False
+        if len(self.A) and np.any(np.abs(self.A @ x - self.b) > tolerance):
+            return False
+        if len(self._G_ineq) and np.any(self._G_ineq @ x - self._h_ineq > tolerance):
+            return False
+        return True
 
     def project(self, x):
         """Project onto equalities; reject if inequalities or bounds are violated."""
@@ -89,6 +111,11 @@ class AffineSystem:
         candidate = self.origin + self.Z @ z0
         if self.satisfied(candidate):
             return candidate
+        # If box projection preserves the affine constraints, it is also the
+        # exact Euclidean projection onto their intersection with the box.
+        clipped = np.clip(candidate, self._lower, self._upper)
+        if self.satisfied(clipped):
+            return clipped
         if not len(z0):
             return None
         G, h = self.G @ self.Z, self.h - self.G @ self.origin

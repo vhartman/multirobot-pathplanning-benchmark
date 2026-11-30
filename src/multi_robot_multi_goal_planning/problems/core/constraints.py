@@ -11,6 +11,79 @@ from .configuration import Configuration
 # from .rai_base_env import rai_env
 import robotic
 
+_HINGE_JOINTS = frozenset(("hingeX", "hingeY", "hingeZ"))
+_TRANS_JOINTS = frozenset(("transX", "transY", "transZ"))
+
+
+def _set_env_state(q_vec, mode, env):
+    """Set mode and joint state on env.C, using cached FK when supported."""
+    fn = getattr(env, "set_joint_state_cached", None)
+    if fn is not None:
+        fn(q_vec, mode)
+        return
+    if mode is not None:
+        env.set_to_mode(mode)
+    env.C.setJointState(q_vec)
+
+
+def _frame_chain_joints(env, mode, frame_name):
+    """Return (all_idx, rot_idx, rot_exact) for the ancestor joint chain of frame_name.
+
+    Cached per (id(env.C), frame_name) because mode switches swap env.C.
+    ``rot_exact`` is True iff every active ancestor joint is a pure hinge or
+    pure translation (no unrecognized/multi-DOF orientation joint).
+    """
+    C = getattr(env, "C", None)
+    if C is None or not hasattr(C, "getFrame") or not hasattr(C, "getJointNames"):
+        return None
+    cache = getattr(env, "_frame_chain_cache", None)
+    if cache is None:
+        cache = {}
+        env._frame_chain_cache = cache
+    key = (id(C), frame_name)
+    cached = cache.get(key)
+    if cached is not None:
+        return cached
+    if mode is not None and hasattr(env, "set_to_mode"):
+        env.set_to_mode(mode)
+        C = env.C
+        key = (id(C), frame_name)
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+    frame = C.getFrame(frame_name)
+    if frame is None:
+        return None
+    jnames = list(C.getJointNames())
+    name_to_idx = {}
+    for idx, jn in enumerate(jnames):
+        base = jn.split(":")[0]
+        name_to_idx.setdefault(base, []).append(idx)
+    all_idx = []
+    rot_idx = []
+    rot_exact = True
+    cur = frame
+    while cur is not None:
+        idxs = name_to_idx.get(cur.name)
+        if idxs:
+            jtype = cur.info().get("joint")
+            all_idx.extend(idxs)
+            if jtype in _HINGE_JOINTS and len(idxs) == 1:
+                rot_idx.extend(idxs)
+            elif jtype in _TRANS_JOINTS:
+                pass
+            else:
+                rot_exact = False
+        cur = cur.getParent()
+    result = (
+        np.asarray(sorted(set(all_idx)), dtype=int),
+        np.asarray(sorted(set(rot_idx)), dtype=int),
+        rot_exact,
+    )
+    cache[key] = result
+    return result
+
+
 class Constraint(ABC):
     @abstractmethod
     def is_fulfilled(self, q: Configuration, mode, env) -> bool:
@@ -20,13 +93,18 @@ class Constraint(ABC):
         """
         pass
 
-    # @abstractmethod
-    # def get_gradient(self, q, env):
-    #     pass
+    def prepare_edge_certifier(self, delta: NDArray, mode, env, steps: int):
+        """Optional per-edge certification hook for ConstraintSet.edge_satisfied.
 
-    # @abstractmethod
-    # def project_to_manifold(self, q, env):
-    #     pass
+        Called once per edge (after endpoints are verified) with ``delta = q2 - q1``
+        and discretization count ``steps``. Return:
+          - ``True``: constraint is mathematically guaranteed to hold on the
+            entire edge (pruned immediately with zero interior checks).
+          - ``callable(q_mid, max_half_span) -> bool``: per-subsegment certifier
+            called after ``is_fulfilled(q_mid, mode, env)`` succeeded.
+          - ``None`` (default): use standard discretization with zero overhead.
+        """
+        return None
 
 
 def get_axes_from_quaternion(quat):
@@ -34,7 +112,7 @@ def get_axes_from_quaternion(quat):
     Returns the x, y, z unit vectors of the frame defined by the quaternion.
     Each axis is a 3D vector in world coordinates.
     """
-    rot = R.from_quat(quat, scalar_first=True)
+    rot = R.from_quat([quat[1], quat[2], quat[3], quat[0]])
     rot_matrix = rot.as_matrix()  # 3x3 rotation matrix
     x_axis = rot_matrix[:, 0]
     y_axis = rot_matrix[:, 1]
@@ -49,48 +127,45 @@ class AffineTaskSpaceEqualityConstraint(Constraint):
     def __init__(self, frame_name, projection_matrix, pose, eps=1e-3):
         self.frame_name = frame_name
 
-        self.mat = projection_matrix
-        self.constraint_pose = pose
+        self.mat = np.asarray(projection_matrix, dtype=float)
+        self.constraint_pose = np.asarray(pose, dtype=float)
+        self._target_flat = self.constraint_pose.reshape(-1)
         self.eps = eps
+        self._tol = 1e-8 + np.asarray(eps, dtype=float) * np.abs(self._target_flat)
         self.type = "nonlinear_equality"
 
         assert self.mat.shape[0] == len(self.constraint_pose)
         assert self.mat.shape[1] == 7
 
+    def residual_is_fulfilled(self, residual):
+        return bool(np.all(np.abs(np.asarray(residual, dtype=float).reshape(-1)) <= self._tol))
+
     def is_fulfilled(self, q: Configuration, mode, env) -> bool:
-        # frame_pose = env.get_frame_pose(self.frame_name)
-        if mode is not None:
-            env.set_to_mode(mode)
-        
-        env.C.setJointState(q.state())
+        _set_env_state(q.state(), mode, env)
         frame_pose = env.C.getFrame(self.frame_name).getPose()
+        return bool(np.all(np.abs(self.mat @ frame_pose - self._target_flat) <= self._tol))
 
-        return all(np.isclose(self.mat @ frame_pose[:, None], self.constraint_pose, self.eps))
-
+    def prepare_edge_certifier(self, delta, mode, env, steps):
+        info = _frame_chain_joints(env, mode, self.frame_name)
+        if info is not None and not np.any(delta[info[0]]):
+            return True
+        return None
 
     def F(self, q_vec, mode, env):
-        if mode is not None:
-            env.set_to_mode(mode)
-        
-        env.C.setJointState(q_vec)
-
+        _set_env_state(q_vec, mode, env)
+        if not np.any(self.mat[:, 3:]):
+            pos = env.C.getFrame(self.frame_name).getPosition()
+            return self.mat[:, :3] @ pos - self._target_flat
         [y, J] = env.C.eval(robotic.FS.pose, [self.frame_name], self.mat, self.constraint_pose)
         return y
-    
 
     def J(self, q_vec, mode, env):
-        if mode is not None:
-            env.set_to_mode(mode)
-        env.C.setJointState(q_vec)
-        
+        _set_env_state(q_vec, mode, env)
         [y, J] = env.C.eval(robotic.FS.pose, [self.frame_name], self.mat, self.constraint_pose)
-
         return J
 
     def FJ(self, q_vec, mode, env):
-        if mode is not None:
-            env.set_to_mode(mode)
-        env.C.setJointState(q_vec)
+        _set_env_state(q_vec, mode, env)
         return env.C.eval(robotic.FS.pose, [self.frame_name], self.mat, self.constraint_pose)
 
 # constraint of the form 
@@ -100,30 +175,47 @@ class AffineTaskSpaceInequalityConstraint(Constraint):
     def __init__(self, frame_name, projection_matrix, pose):
         self.frame_name = frame_name
 
-        self.mat = projection_matrix
-        self.constraint_pose = pose
+        self.mat = np.asarray(projection_matrix, dtype=float)
+        self.constraint_pose = np.asarray(pose, dtype=float)
+        self._target_flat = self.constraint_pose.reshape(-1)
+        self._pos_only = not np.any(self.mat[:, 3:])
         self.type = "nonlinear_inequality"
 
         assert self.mat.shape[0] == len(self.constraint_pose)
         assert self.mat.shape[1] == 7
 
-    def is_fulfilled(self, q: Configuration, mode, env) -> bool:
-        # frame_pose = env.get_frame_pose(self.frame_name)
-        if mode is not None:
-            env.set_to_mode(mode)
-        env.C.setJointState(q.state())
-        frame_pose = env.C.getFrame(self.frame_name).getPose()
+    def residual_is_fulfilled(self, residual):
+        return bool(np.all(np.asarray(residual, dtype=float).reshape(-1) < 0.0))
 
-        return all(self.mat @ frame_pose[:, None] <  self.constraint_pose)
+    def is_fulfilled(self, q: Configuration, mode, env) -> bool:
+        _set_env_state(q.state(), mode, env)
+        if self._pos_only:
+            pos = env.C.getFrame(self.frame_name).getPosition()
+            return bool(np.all(self.mat[:, :3] @ pos < self._target_flat))
+        frame_pose = env.C.getFrame(self.frame_name).getPose()
+        return bool(np.all(self.mat @ frame_pose < self._target_flat))
+
+    def prepare_edge_certifier(self, delta, mode, env, steps):
+        info = _frame_chain_joints(env, mode, self.frame_name)
+        if info is not None and not np.any(delta[info[0]]):
+            return True
+        return None
 
     def GJ(self, q_vec, mode, env):
-        if mode is not None:
-            env.set_to_mode(mode)
-        env.C.setJointState(q_vec)
-        return env.C.eval(robotic.FS.pose, [self.frame_name], self.mat, self.constraint_pose)
+        _set_env_state(q_vec, mode, env)
+        if self._pos_only:
+            pos, J_pos = env.C.eval(robotic.FS.position, [self.frame_name])
+            return self.mat[:, :3] @ pos - self._target_flat, self.mat[:, :3] @ J_pos
+        pose, J_pose = env.C.eval(robotic.FS.pose, [self.frame_name])
+        return self.mat @ pose - self._target_flat, self.mat @ J_pose
 
     def G(self, q_vec, mode, env):
-        return self.GJ(q_vec, mode, env)[0]
+        _set_env_state(q_vec, mode, env)
+        if self._pos_only:
+            pos = env.C.getFrame(self.frame_name).getPosition()
+            return self.mat[:, :3] @ pos - self._target_flat
+        pose = env.C.getFrame(self.frame_name).getPose()
+        return self.mat @ pose - self._target_flat
 
     def dG(self, q_vec, mode, env):
         return self.GJ(q_vec, mode, env)[1]
@@ -137,16 +229,16 @@ def relative_pose(a, b):
     pa, qa = np.array(a[:3]), np.array(a[3:])
     pb, qb = np.array(b[:3]), np.array(b[3:])
 
-    # rotation matrices
-    Ra = R.from_quat(qa, scalar_first=True)
-    Rb = R.from_quat(qb, scalar_first=True)
+    # rotation matrices (scipy expects xyzw by default across all versions)
+    Ra = R.from_quat([qa[1], qa[2], qa[3], qa[0]])
+    Rb = R.from_quat([qb[1], qb[2], qb[3], qb[0]])
 
     # relative position
     prel = Ra.inv().apply(pb - pa)
 
     # relative orientation
-    qrel = Ra.inv() * Rb
-    qrel = qrel.as_quat(scalar_first=True)  # (x,y,z,w)
+    qxyzw = (Ra.inv() * Rb).as_quat()
+    qrel = np.array([qxyzw[3], qxyzw[0], qxyzw[1], qxyzw[2]])  # (w,x,y,z)
 
     return np.concatenate([prel, qrel])
 
@@ -157,46 +249,49 @@ def relative_pose(a, b):
 class RelativeAffineTaskSpaceEqualityConstraint(Constraint):
     def __init__(self, frame_names: List[str], mat, rel_pose, eps: float = 1e-3):
         self.frames = frame_names
-        self.mat = mat
-        self.desired_relative_pose = rel_pose
+        self.mat = np.asarray(mat, dtype=float)
+        self.desired_relative_pose = np.asarray(rel_pose, dtype=float)
+        self._pos_only = not bool(np.any(self.mat[:, 3:]))
+        self._target_pos = self.desired_relative_pose.reshape(-1)[:3] if self._pos_only else None
         self.eps = eps
         self.type ="nonlinear_equality"
 
         # assert self.mat.shape[0] == len(self.desired_relative_pose)
         assert self.mat.shape[1] == 7
 
+    def residual_is_fulfilled(self, residual):
+        return bool(np.all(np.abs(residual) < self.eps))
+
     def is_fulfilled(self, q, mode, env):
-        # frame_1_pose = env.get_frame_pose(q, self.frames[0])
-        # frame_2_pose = env.get_frame_pose(q, self.frames[1])
-
         residual = self.F(q.state(), mode, env)
+        return self.residual_is_fulfilled(residual)
 
-        return all(abs(residual) < self.eps)
-    
+    def prepare_edge_certifier(self, delta, mode, env, steps):
+        i0 = _frame_chain_joints(env, mode, self.frames[0])
+        i1 = _frame_chain_joints(env, mode, self.frames[1])
+        if (i0 is not None and i1 is not None
+                and not np.any(delta[i0[0]])
+                and not np.any(delta[i1[0]])):
+            return True
+        return None
+
     def J(self, q, mode, env):
-        if mode is not None:
-            env.set_to_mode(mode)
-        
-        env.C.setJointState(q)
-
+        _set_env_state(q, mode, env)
         [y, J] = env.C.eval(robotic.FS.poseRel, [self.frames[1], self.frames[0]], self.mat, self.desired_relative_pose)
-
         return J
 
     def F(self, q, mode, env):
-        if mode is not None:
-            env.set_to_mode(mode)
-        
-        env.C.setJointState(q)
-
+        _set_env_state(q, mode, env)
+        if self._pos_only:
+            fa = env.C.getFrame(self.frames[0])
+            fb = env.C.getFrame(self.frames[1])
+            prel = fa.getRotationMatrix().T @ (fb.getPosition() - fa.getPosition())
+            return self.mat[:, :3] @ (prel - self._target_pos)
         [y, J] = env.C.eval(robotic.FS.poseRel, [self.frames[1], self.frames[0]], self.mat, self.desired_relative_pose)
-        
         return y
 
     def FJ(self, q, mode, env):
-        if mode is not None:
-            env.set_to_mode(mode)
-        env.C.setJointState(q)
+        _set_env_state(q, mode, env)
         [y, J] = env.C.eval(robotic.FS.poseRel, [self.frames[1], self.frames[0]], self.mat, self.desired_relative_pose)
         return y, J
 
@@ -207,8 +302,10 @@ class RelativeAffineTaskSpaceEqualityConstraint(Constraint):
 class RelativeAffineTaskSpaceInequalityConstraint(Constraint):
     def __init__(self, frame_names: List[str], mat, rel_pose):
         self.frames = frame_names
-        self.mat = mat
-        self.desired_relative_pose = rel_pose
+        self.mat = np.asarray(mat, dtype=float)
+        self.desired_relative_pose = np.asarray(rel_pose, dtype=float)
+        self._pos_only = not bool(np.any(self.mat[:, 3:]))
+        self._rhs_flat = self.desired_relative_pose.reshape(-1)
         self.type ="nonlinear_inequality"
 
         # could possibly change in the future.
@@ -217,30 +314,36 @@ class RelativeAffineTaskSpaceInequalityConstraint(Constraint):
         assert self.mat.shape[0] == len(self.desired_relative_pose)
         assert self.mat.shape[1] == 7
 
+    def residual_is_fulfilled(self, residual):
+        return bool(np.all(residual <= 0.0))
+
     def is_fulfilled(self, q, mode, env):
-        # frame_1_pose = env.get_frame_pose(q, self.frames[0])
-        # frame_2_pose = env.get_frame_pose(q, self.frames[1])
+        return self.residual_is_fulfilled(self.G(q.state(), mode, env))
 
-        if mode is not None:
-            env.set_to_mode(mode)
-        
-        env.C.setJointState(q.state())
-        frame_1_pose = env.C.getFrame(self.frames[0]).getPose()
-
-        env.C.setJointState(q.state())
-        frame_2_pose = env.C.getFrame(self.frames[1]).getPose()
-
-        rel_pose = relative_pose(frame_1_pose, frame_2_pose)
-
-        return all(self.mat @ rel_pose[:, None] <= self.desired_relative_pose)
+    def prepare_edge_certifier(self, delta, mode, env, steps):
+        i0 = _frame_chain_joints(env, mode, self.frames[0])
+        i1 = _frame_chain_joints(env, mode, self.frames[1])
+        if (i0 is not None and i1 is not None
+                and not np.any(delta[i0[0]])
+                and not np.any(delta[i1[0]])):
+            return True
+        return None
 
     def GJ(self, q_vec, mode, env):
-        if mode is not None:
-            env.set_to_mode(mode)
-        env.C.setJointState(q_vec)
-        return env.C.eval(robotic.FS.poseRel, [self.frames[1], self.frames[0]], self.mat, self.desired_relative_pose)
+        _set_env_state(q_vec, mode, env)
+        pose, jacobian = env.C.eval(robotic.FS.poseRel, [self.frames[1], self.frames[0]])
+        return (
+            self.mat @ pose - self._rhs_flat,
+            self.mat @ jacobian,
+        )
 
     def G(self, q_vec, mode, env):
+        if self._pos_only:
+            _set_env_state(q_vec, mode, env)
+            fa = env.C.getFrame(self.frames[0])
+            fb = env.C.getFrame(self.frames[1])
+            prel = fa.getRotationMatrix().T @ (fb.getPosition() - fa.getPosition())
+            return self.mat[:, :3] @ prel - self._rhs_flat
         return self.GJ(q_vec, mode, env)[0]
 
     def dG(self, q_vec, mode, env):
@@ -305,64 +408,68 @@ class AffineConfigurationSpaceInequalityConstraint(Constraint):
 class AffineRelativeFrameOrientationConstraint(Constraint):
     def __init__(self, frame_names, vector, desired_orientation_vector, epsilon):
         self.frame_names = frame_names
-        self.desired_orientation_vector = desired_orientation_vector
+        self.desired_orientation_vector = np.asarray(desired_orientation_vector, dtype=float)
         self.epsilon = epsilon
         self.vector = vector
         self.type = "nonlinear_equality"
 
         assert self.vector in ["x", "y", "z"]
+        self._axis_col = {"x": 0, "y": 1, "z": 2}[self.vector]
+
+    def residual_is_fulfilled(self, residual):
+        return bool(np.all(np.abs(residual) < self.epsilon))
 
     def is_fulfilled(self, q, mode, env):
         residual = self.F(q.state(), mode, env)
-        return all(np.abs(residual) < self.epsilon)
+        return self.residual_is_fulfilled(residual)
 
+
+    def prepare_edge_certifier(self, delta, mode, env, steps):
+        i0 = _frame_chain_joints(env, mode, self.frame_names[0])
+        i1 = _frame_chain_joints(env, mode, self.frame_names[1])
+        if i0 is None or i1 is None:
+            return None
+        if not np.any(delta[i0[0]]) and not np.any(delta[i1[0]]):
+            return True
+        if not (i0[2] and i1[2]):
+            return None
+        alpha_full = float(np.sum(np.abs(delta[i0[1]])) + np.sum(np.abs(delta[i1[1]])))
+        if alpha_full == 0.0:
+            return True
+        if alpha_full * (2.0 / steps) >= self.epsilon:
+            return None
+        eps_safe = self.epsilon - 1e-12
+
+        def _cert(q_mid, max_half_span):
+            alpha = max_half_span * alpha_full
+            if alpha >= eps_safe:
+                return False
+            res = np.asarray(self.F(q_mid.state(), mode, env), dtype=float).reshape(-1)
+            return bool(np.all(np.abs(res) + alpha < eps_safe))
+
+        return _cert
 
     def J(self, q, mode, env):
-        if mode is not None:
-            env.set_to_mode(mode)
-        
-        env.C.setJointState(q)
-        
-        # fs = robotic.FS.vectorXDiff
+        _set_env_state(q, mode, env)
         if self.vector == "x":
             fs = robotic.FS.vectorXRel
         elif self.vector == "y":
-            # fs = robotic.FS.vectorYDiff
             fs = robotic.FS.vectorYRel
         elif self.vector == "z":
-            # fs = robotic.FS.vectorZDiff
             fs = robotic.FS.vectorZRel
         else:
             raise ValueError
-        
         [y, J] = env.C.eval(fs, [self.frame_names[0], self.frame_names[1]], 1, self.desired_orientation_vector)
         return J
 
     def F(self, q, mode, env):
-        if mode is not None:
-            env.set_to_mode(mode)
-        
-        env.C.setJointState(q)
-
-        # fs = robotic.FS.vectorXDiff
-        if self.vector == "x":
-            fs = robotic.FS.vectorXRel
-        elif self.vector == "y":
-            # fs = robotic.FS.vectorYDiff
-            fs = robotic.FS.vectorYRel
-        elif self.vector == "z":
-            # fs = robotic.FS.vectorZDiff
-            fs = robotic.FS.vectorZRel
-        else:
-            raise ValueError
-        
-        [y, J] = env.C.eval(fs, [self.frame_names[0], self.frame_names[1]], 1, self.desired_orientation_vector)
-        return y
+        _set_env_state(q, mode, env)
+        R0 = env.C.getFrame(self.frame_names[0]).getRotationMatrix()
+        R1 = env.C.getFrame(self.frame_names[1]).getRotationMatrix()
+        return R1.T @ R0[:, self._axis_col] - self.desired_orientation_vector
 
     def FJ(self, q, mode, env):
-        if mode is not None:
-            env.set_to_mode(mode)
-        env.C.setJointState(q)
+        _set_env_state(q, mode, env)
         if self.vector == "x":
             fs = robotic.FS.vectorXRel
         elif self.vector == "y":
@@ -379,74 +486,74 @@ class AffineRelativeFrameOrientationConstraint(Constraint):
 class AffineFrameOrientationConstraint(Constraint):
     def __init__(self, frame_name, vector, desired_orientation_vector, epsilon):
         self.frame_name = frame_name
-        self.desired_orientation_vector = desired_orientation_vector
+        self.desired_orientation_vector = np.asarray(desired_orientation_vector, dtype=float)
         self.epsilon = epsilon
         self.vector = vector
         self.type = "nonlinear_equality"
 
         assert self.vector in ["x", "y", "z"]
+        self._axis_col = {"x": 0, "y": 1, "z": 2}[self.vector]
+        self._tol = self.epsilon + 1e-5 * np.abs(self.desired_orientation_vector)
+        self._tol_min = float(np.min(self._tol))
+
+    def residual_is_fulfilled(self, residual):
+        # Match np.isclose's default relative tolerance (1e-5).
+        return bool(np.all(np.abs(residual) <= self._tol))
 
     def is_fulfilled(self, q, mode, env):
-        # TODO: make applicable to all envs
-        if mode is not None:
-            env.set_to_mode(mode)
-        env.C.setJointState(q.state())
-        frame_pose = env.C.getFrame(self.frame_name).getPose()
+        _set_env_state(q.state(), mode, env)
+        rotation = env.C.getFrame(self.frame_name).getRotationMatrix()
+        axis_to_check = rotation[:, self._axis_col]
+        return bool(np.all(np.abs(axis_to_check - self.desired_orientation_vector) <= self._tol))
 
-        # get vector from quaternion
-        x_axis, y_axis, z_axis = get_axes_from_quaternion(frame_pose[3:])
+    def prepare_edge_certifier(self, delta, mode, env, steps):
+        info = _frame_chain_joints(env, mode, self.frame_name)
+        if info is None:
+            return None
+        all_idx, rot_idx, rot_exact = info
+        if not rot_exact:
+            return True if not np.any(delta[all_idx]) else None
+        alpha_full = float(np.sum(np.abs(delta[rot_idx])))
+        if alpha_full == 0.0:
+            return True
+        if alpha_full * (2.0 / steps) >= self._tol_min:
+            return None
+        tol_safe = self._tol - 1e-12
+        tol_min = self._tol_min - 1e-12
+        axis_col = self._axis_col
+        desired = self.desired_orientation_vector
+        frame_name = self.frame_name
 
-        if self.vector == "x":
-            axis_to_check = x_axis
-        elif self.vector == "y":
-            axis_to_check = y_axis
-        elif self.vector == "z":
-            axis_to_check = z_axis
-        else:
-            raise ValueError
-        
-        return all(np.isclose(axis_to_check, self.desired_orientation_vector, atol=self.epsilon))
+        def _cert(q_mid, max_half_span):
+            alpha = max_half_span * alpha_full
+            if alpha >= tol_min:
+                return False
+            _set_env_state(q_mid.state(), mode, env)
+            axis_mid = env.C.getFrame(frame_name).getRotationMatrix()[:, axis_col]
+            return bool(np.all(np.abs(axis_mid - desired) + alpha <= tol_safe))
 
+        return _cert
 
     def J(self, q, mode, env):
-        if mode is not None:
-            env.set_to_mode(mode)
-        
-        env.C.setJointState(q)
-        
+        _set_env_state(q, mode, env)
         fs = robotic.FS.vectorX
-
         if self.vector == "y":
             fs = robotic.FS.vectorY
         elif self.vector == "z":
             fs = robotic.FS.vectorZ
         elif self.vector != "x":
             raise ValueError
-        
         [y, J] = env.C.eval(fs, [self.frame_name], 1, self.desired_orientation_vector)
         return J
 
     def F(self, q, mode, env):
-        if mode is not None:
-            env.set_to_mode(mode)
-        
-        env.C.setJointState(q)
-
-        fs = robotic.FS.vectorX
-        if self.vector == "y":
-            fs = robotic.FS.vectorY
-        elif self.vector == "z":
-            fs = robotic.FS.vectorZ
-        elif self.vector != "x":
-            raise ValueError
-        
-        [y, J] = env.C.eval(fs, [self.frame_name], 1, self.desired_orientation_vector)
-        return y
+        _set_env_state(q, mode, env)
+        rotation = env.C.getFrame(self.frame_name).getRotationMatrix()
+        axis = rotation[:, self._axis_col]
+        return axis - self.desired_orientation_vector
 
     def FJ(self, q, mode, env):
-        if mode is not None:
-            env.set_to_mode(mode)
-        env.C.setJointState(q)
+        _set_env_state(q, mode, env)
         fs = robotic.FS.vectorX
         if self.vector == "y":
             fs = robotic.FS.vectorY
@@ -618,24 +725,58 @@ class FrameAxisConeConstraint(Constraint):
             raise ValueError("Expected an axis, nonzero direction, angle in [0, pi] and nonnegative tolerance")
         self.frame_name = frame_name
         self.axis = axis
+        self._axis_col = {"x": 0, "y": 1, "z": 2}[axis]
         self.feature = features[axis]
         self.direction = direction / length
         self.max_angle = float(max_angle)
+        self._cos_max_angle = float(np.cos(self.max_angle))
         self.eps = float(eps)
 
     def GJ(self, q_vec, mode, env):
-        if mode is not None:
-            env.set_to_mode(mode)
-        env.C.setJointState(q_vec)
+        _set_env_state(q_vec, mode, env)
         axis, jacobian = env.C.eval(self.feature, [self.frame_name])
-        return (np.array([np.cos(self.max_angle) - self.direction @ axis]),
+        return (np.array([self._cos_max_angle - self.direction @ axis]),
                 -(self.direction @ jacobian)[None, :])
 
     def G(self, q_vec, mode, env):
-        return self.GJ(q_vec, mode, env)[0]
+        _set_env_state(q_vec, mode, env)
+        rotation = env.C.getFrame(self.frame_name).getRotationMatrix()
+        axis = rotation[:, self._axis_col]
+        return np.array([self._cos_max_angle - self.direction @ axis])
+
+    def prepare_edge_certifier(self, delta, mode, env, steps):
+        info = _frame_chain_joints(env, mode, self.frame_name)
+        if info is None:
+            return None
+        all_idx, rot_idx, rot_exact = info
+        if not rot_exact:
+            return True if not np.any(delta[all_idx]) else None
+        alpha_full = float(np.sum(np.abs(delta[rot_idx])))
+        if alpha_full == 0.0:
+            return True
+        if alpha_full * (2.0 / steps) >= self.max_angle:
+            return None
+        max_angle_safe = self.max_angle - 1e-12
+        axis_col = self._axis_col
+        direction = self.direction
+        frame_name = self.frame_name
+
+        def _cert(q_mid, max_half_span):
+            alpha = max_half_span * alpha_full
+            if alpha >= max_angle_safe:
+                return False
+            _set_env_state(q_mid.state(), mode, env)
+            axis_mid = env.C.getFrame(frame_name).getRotationMatrix()[:, axis_col]
+            dot = float(np.clip(direction @ axis_mid, -1.0, 1.0))
+            return float(np.arccos(dot)) + alpha <= max_angle_safe
+
+        return _cert
 
     def dG(self, q_vec, mode, env):
         return self.GJ(q_vec, mode, env)[1]
 
+    def residual_is_fulfilled(self, residual):
+        return bool(np.all(residual <= self.eps))
+
     def is_fulfilled(self, q, mode, env):
-        return bool(np.all(self.G(q.state(), mode, env) <= self.eps))
+        return self.residual_is_fulfilled(self.G(q.state(), mode, env))

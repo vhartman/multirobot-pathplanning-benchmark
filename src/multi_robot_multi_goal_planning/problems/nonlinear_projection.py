@@ -104,8 +104,10 @@ def project_backtracking(q, constraints, mode=None, env=None, max_iters=80,
     if x is None:
         return None
 
+    residual_checks = [getattr(c, "residual_is_fulfilled", None) for c in nonlinear]
+
     def evaluate(x, jacobian):
-        residuals, jacobians = [], []
+        residuals, jacobians, raw_values = [], [], []
         for c in nonlinear:
             if c.type == 'nonlinear_equality':
                 if jacobian and hasattr(c, 'FJ'):
@@ -115,6 +117,7 @@ def project_backtracking(q, constraints, mode=None, env=None, max_iters=80,
                     if jacobian:
                         derivative = c.J(x, mode, env)
                 value = np.asarray(value, dtype=float).reshape(-1)
+                raw_values.append(value)
             else:
                 if jacobian and hasattr(c, 'GJ'):
                     value, derivative = c.GJ(x, mode, env)
@@ -123,6 +126,7 @@ def project_backtracking(q, constraints, mode=None, env=None, max_iters=80,
                     if jacobian:
                         derivative = c.dG(x, mode, env)
                 value = np.asarray(value, dtype=float).reshape(-1)
+                raw_values.append(value)
                 if jacobian:
                     derivative = np.asarray(derivative).reshape(-1, n).copy()
                     derivative[value <= 0] = 0
@@ -132,18 +136,32 @@ def project_backtracking(q, constraints, mode=None, env=None, max_iters=80,
                 jacobians.append(np.asarray(derivative, dtype=float).reshape(-1, n))
         r = np.concatenate(residuals) if residuals else np.empty(0)
         J = np.vstack(jacobians) if jacobians else np.empty((0, n))
-        return r, J
+        return r, J, raw_values
+
+    def is_feasible(x_vec, raw_values):
+        if not system.satisfied(x_vec):
+            return False
+        candidate = None
+        for c, check, value in zip(nonlinear, residual_checks, raw_values):
+            if check is not None:
+                if not check(value):
+                    return False
+            else:
+                if candidate is None:
+                    candidate = q.from_flat(x_vec)
+                if not c.is_fulfilled(candidate, mode, env):
+                    return False
+        return True
 
     for iteration in range(max_iters+1):
-        candidate = q.from_flat(x)
-        r, J = evaluate(x, True)
+        r, J, values = evaluate(x, True)
         merit = float(r @ r)
         if trace is not None:
             trace.append({'iteration': iteration, 'residual_norm': float(np.sqrt(merit))})
         if not np.isfinite(merit) or not np.all(np.isfinite(J)):
             return None
-        if system.satisfied(x) and all(c.is_fulfilled(candidate, mode, env) for c in nonlinear):
-            return candidate
+        if is_feasible(x, values):
+            return q.from_flat(x)
         if iteration == max_iters or system.Z.shape[1] == 0:
             return None
         reduced = J @ system.Z
@@ -158,9 +176,11 @@ def project_backtracking(q, constraints, mode=None, env=None, max_iters=80,
             trial = system.project_feasible(x + (0.5**power)*direction)
             if trial is None:
                 continue
-            residual, _ = evaluate(trial, False)
+            residual, _, trial_values = evaluate(trial, False)
             trial_merit = float(residual @ residual)
             if np.isfinite(trial_merit) and trial_merit < merit:
+                if trace is None and is_feasible(trial, trial_values):
+                    return q.from_flat(trial)
                 x = trial
                 accepted = True
                 break

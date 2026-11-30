@@ -1,6 +1,47 @@
 """Collect mode-local path constraints independently of sampling and projection."""
 
+from collections import OrderedDict
 import numpy as np
+
+
+class _ModeBoundConstraint:
+    """Evaluate a constraint in a fixed scene mode during dual-mode transition projection."""
+
+    def __init__(self, constraint, bound_mode):
+        self._constraint = constraint
+        self._bound_mode = bound_mode
+        self.type = constraint.type
+        if hasattr(constraint, "eps"):
+            self.eps = constraint.eps
+        if hasattr(constraint, "epsilon"):
+            self.epsilon = constraint.epsilon
+        if hasattr(constraint, "residual_is_fulfilled"):
+            self.residual_is_fulfilled = constraint.residual_is_fulfilled
+
+    def is_fulfilled(self, q, mode, env):
+        return self._constraint.is_fulfilled(q, self._bound_mode, env)
+
+    def F(self, q, mode, env):
+        return self._constraint.F(q, self._bound_mode, env)
+
+    def J(self, q, mode, env):
+        return self._constraint.J(q, self._bound_mode, env)
+
+    def FJ(self, q, mode, env):
+        if hasattr(self._constraint, "FJ"):
+            return self._constraint.FJ(q, self._bound_mode, env)
+        return self._constraint.F(q, self._bound_mode, env), self._constraint.J(q, self._bound_mode, env)
+
+    def G(self, q, mode, env):
+        return self._constraint.G(q, self._bound_mode, env)
+
+    def dG(self, q, mode, env):
+        return self._constraint.dG(q, self._bound_mode, env)
+
+    def GJ(self, q, mode, env):
+        if hasattr(self._constraint, "GJ"):
+            return self._constraint.GJ(q, self._bound_mode, env)
+        return self._constraint.G(q, self._bound_mode, env), self._constraint.dG(q, self._bound_mode, env)
 
 
 class ConstraintSet:
@@ -23,8 +64,19 @@ class ConstraintSet:
         self.ineq_aff = tuple(groups["affine_inequality"])
         self.eq_nl = tuple(groups["nonlinear_equality"])
         self.ineq_nl = tuple(groups["nonlinear_inequality"])
+        self._nl_prep = tuple(
+            (c, getattr(c, "prepare_edge_certifier", None))
+            for c in (self.eq_nl + self.ineq_nl)
+        )
+        # Affine constraints with tolerance >= 1e-8 are already certified by self.affine.satisfied(x).
+        self._check_constraints = tuple(
+            c for c in self.constraints
+            if c.type.startswith("nonlinear")
+            or getattr(c, "eps", getattr(c, "epsilon", 1e-8)) < 1e-8
+        )
         self.kinds = frozenset(kind for kind, values in groups.items() if values)
         self._affine = None
+        self._fixed_affine = OrderedDict()
 
     @property
     def has_nonlinear(self):
@@ -32,6 +84,17 @@ class ConstraintSet:
 
     def _affine_system(self, fixed=None):
         from .affine_system import AffineSystem
+        key = tuple(fixed or ())
+        values = tuple((fixed or {}).values())
+        if key in self._fixed_affine:
+            self._fixed_affine.move_to_end(key)
+            previous, system = self._fixed_affine[key]
+            if values != previous:
+                base_len = len(system.b) - len(fixed)
+                rhs = np.r_[system.b[:base_len], values]
+                system = system.with_equality_rhs(rhs)
+                self._fixed_affine[key] = (values, system)
+            return system
         dimension = len(self.env.get_start_pos().state())
         equalities = [(c.mat, c.constraint_pose) for c in self.eq_aff]
         if fixed:
@@ -39,9 +102,16 @@ class ConstraintSet:
             if np.any(indices < 0) or np.any(indices >= dimension):
                 raise ValueError("Pinned coordinate outside configuration")
             equalities.append((np.eye(dimension)[indices], list(fixed.values())))
-        return AffineSystem(dimension, equalities,
-                            [(c.mat, c.constraint_pose) for c in self.ineq_aff],
-                            getattr(self.env, "limits", None))
+        system = AffineSystem(
+            dimension,
+            equalities,
+            [(c.mat, c.constraint_pose) for c in self.ineq_aff],
+            getattr(self.env, "limits", None),
+        )
+        self._fixed_affine[key] = (values, system)
+        if len(self._fixed_affine) > 32:
+            self._fixed_affine.popitem(last=False)
+        return system
 
     @property
     def affine(self):
@@ -55,17 +125,18 @@ class ConstraintSet:
             raise ValueError("Pinned coordinate outside configuration")
         return (self.affine.satisfied(x)
                 and all(abs(x[i] - value) <= 1e-8 for i, value in (fixed or {}).items())
-                and all(c.is_fulfilled(q, self.mode, self.env) for c in self.constraints))
+                and all(c.is_fulfilled(q, self.mode, self.env) for c in self._check_constraints))
 
-    def edge_satisfied(self, q1, q2, resolution=None, should_stop=None):
+    def edge_satisfied(self, q1, q2, resolution=None, should_stop=None, *, endpoints_checked=False):
         """Check the straight segment; nonlinear feasibility is discretized.
 
         Affine feasibility follows from the endpoints. Nonlinear checks also
         include interior samples, with at least a midpoint for short edges.
+        endpoints_checked is for callers that just verified both unchanged vertices.
         """
         if should_stop is not None and should_stop():
             return False
-        if not self.satisfied(q1) or not self.satisfied(q2):
+        if not endpoints_checked and (not self.satisfied(q1) or not self.satisfied(q2)):
             return False
         if not self.has_nonlinear:
             return True
@@ -75,19 +146,62 @@ class ConstraintSet:
         origin = q1.state()
         delta = q2.state() - origin
         steps = max(2, int(np.ceil(np.max(np.abs(delta)) / resolution)))
-        intervals = [(1, steps - 1)]
-        nonlinear = self.eq_nl + self.ineq_nl
+        # Prepare optional per-edge certifiers once before subdividing.
+        active_plain = []
+        active_cert = []
+        for c, prep in self._nl_prep:
+            res = prep(delta, self.mode, self.env, steps) if prep is not None else None
+            if res is True:
+                continue  # certified invariant/satisfied on entire edge
+            if callable(res):
+                active_cert.append((c, res))
+            else:
+                active_plain.append(c)
+        if not active_plain and not active_cert:
+            return True
+        if not active_cert:
+            # Fast path: no subsegment certifiers needed (zero extra overhead).
+            nl = tuple(active_plain)
+            intervals = [(1, steps - 1)]
+            while intervals:
+                lo, hi = intervals.pop()
+                if lo > hi:
+                    continue
+                if should_stop is not None and should_stop():
+                    return False
+                mid = (lo + hi) // 2
+                q = q1.from_flat(origin + delta * (mid / steps))
+                if not all(c.is_fulfilled(q, self.mode, self.env) for c in nl):
+                    return False
+                intervals.extend(((mid + 1, hi), (lo, mid - 1)))
+            return True
+
+        # General path: prune certifiable constraints as subsegments narrow.
+        initial = tuple((c, None) for c in active_plain) + tuple(active_cert)
+        intervals = [(0, steps, initial)]
         while intervals:
-            lo, hi = intervals.pop()
-            if lo > hi:
+            lo, hi, active = intervals.pop()
+            if hi - lo <= 1 or not active:
                 continue
             if should_stop is not None and should_stop():
                 return False
             mid = (lo + hi) // 2
             q = q1.from_flat(origin + delta * (mid / steps))
-            if not all(c.is_fulfilled(q, self.mode, self.env) for c in nonlinear):
+            if not all(c.is_fulfilled(q, self.mode, self.env) for c, _ in active):
                 return False
-            intervals.extend(((mid + 1, hi), (lo, mid - 1)))
+            span = hi - lo
+            if span <= 2:
+                continue
+            if span >= 4:
+                max_half_span = max(mid - lo, hi - mid) / steps
+                remaining = tuple(
+                    pair for pair in active
+                    if pair[1] is None or not pair[1](q, max_half_span)
+                )
+                if not remaining:
+                    continue
+                active = remaining
+            intervals.extend(((mid, hi, active), (lo, mid, active)))
         return True
 
     def project(self, q, fixed=None, *, nonlinear_method="backtracking"):
@@ -127,7 +241,9 @@ class ConstraintProvider:
 
     def _task_constraints(self, task_ids):
         for task_id in dict.fromkeys(task_ids):
-            yield from self.env.tasks[task_id].constraints
+            task = self.env.tasks[task_id]
+            if all(task_ids[self.env.robots.index(r)] == task_id for r in task.robots):
+                yield from task.constraints
 
     def required_types(self):
         """Include all tasks, not just those active in the initial mode."""
@@ -170,15 +286,49 @@ class ConstraintProvider:
             previous = state
         return True
 
-    def for_transition(self, mode, next_task_ids):
-        """Project in the outgoing scene, including incoming affine constraints.
+    def incoming_nonlinear_constraints(self, mode, next_task_ids):
+        """Return nonlinear constraints newly introduced in next_task_ids."""
+        next_task_ids = () if next_task_ids is None else tuple(next_task_ids)
+        if not next_task_ids:
+            return ()
+        key = ("incoming_nl", id(mode), next_task_ids)
+        cached = self._cache.get(key)
+        if cached is not None:
+            return cached
+        outgoing_ids = {id(c) for c in self.for_mode(mode).constraints}
+        incoming = tuple(
+            c for c in self._task_constraints(next_task_ids)
+            if c.type.startswith("nonlinear") and id(c) not in outgoing_ids
+        )
+        self._cache[key] = incoming
+        return incoming
 
-        Incoming nonlinear constraints must be checked in the successor scene
-        after constructing it from the transition configuration.
+    def for_transition(self, mode, next_task_ids, successor_mode=None):
+        """Project in the outgoing scene, including incoming constraints.
+
+        Incoming affine constraints are always included. When ``successor_mode``
+        is supplied and ``next_task_ids`` introduces new nonlinear constraints,
+        those constraints are bound to ``successor_mode`` and projected jointly
+        with the outgoing constraints.
         """
         next_task_ids = () if next_task_ids is None else tuple(next_task_ids)
         if not next_task_ids:
             return self.for_mode(mode)
+        if successor_mode is not None:
+            incoming_nl = self.incoming_nonlinear_constraints(mode, next_task_ids)
+            if incoming_nl:
+                key = ("joint", id(mode), id(successor_mode))
+                if key not in self._cache:
+                    constraints = list(self.for_mode(mode).constraints)
+                    constraints.extend(
+                        c for c in self._task_constraints(next_task_ids)
+                        if c.type in ("affine_equality", "affine_inequality")
+                    )
+                    constraints.extend(
+                        _ModeBoundConstraint(c, successor_mode) for c in incoming_nl
+                    )
+                    self._cache[key] = ConstraintSet(self.env, mode, constraints)
+                return self._cache[key]
         key = (id(mode), next_task_ids)
         if key not in self._cache:
             constraints = list(self.for_mode(mode).constraints)
