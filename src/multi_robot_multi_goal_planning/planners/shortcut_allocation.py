@@ -38,7 +38,12 @@ import numpy as np
 
 from multi_robot_multi_goal_planning.problems.util import path_cost
 
-from .shortcutting import damped_shortcut_chunk, remove_interpolated_nodes, robot_mode_shortcut
+from .shortcutting import (
+    compress_collinear_certified,
+    damped_shortcut_chunk,
+    remove_interpolated_nodes,
+    robot_mode_shortcut,
+)
 
 DAMPED = "damped"
 
@@ -49,8 +54,13 @@ class ShortcutAllocator:
         self.planner = planner
         self.ops = ([name.strip() for name in config.shortcut_policies.split(",") if name.strip()]
                     or [config.shortcutting_run_choice])
-        if config.shortcut_damped and not planner.has_path_constraints:
-            self.ops.append(DAMPED)  # damped candidates are only collision checked
+        if planner.has_nonlinear_constraints and self.ops == ["tree_compatible", "index_tree"]:
+            # Run equality-respecting mechanism_compatible before fine index_tree
+            # so shared-base problems avoid overconstrained 1-DOF blocks while
+            # independent-arm scenes keep partial-joint polishing.
+            self.ops = ["tree_compatible", "mechanism_compatible", "index_tree"]
+        if config.shortcut_damped:
+            self.ops.append(DAMPED)
         n = len(self.ops)
         self._expected = [None] * n  # expected rate of each operator; None: never run
         self._fresh = [None] * n  # its rate when it last ran first on a changed path
@@ -119,7 +129,10 @@ class ShortcutAllocator:
         if op == DAMPED:
             new_path, gain, _ = damped_shortcut_chunk(
                 env, path, proposals or config.shortcut_damped_chunk, config.shortcut_damped_steps,
-                env.collision_resolution, env.collision_tolerance)
+                env.collision_resolution, env.collision_tolerance,
+                constraints=(planner.constraint_provider if planner.has_path_constraints else None),
+                nonlinear_projection=config.nl_projection,
+                should_stop=planner._planning_expired)
             new_cost = path_cost(new_path, env.cost) if gain > 0 else cost
         else:
             new_path, result = robot_mode_shortcut(
@@ -176,5 +189,13 @@ class ShortcutAllocator:
                 self._skipped[k] = 0 if ran else self._skipped[k] + 1
         if improved is not None:
             t0 = time.perf_counter()
-            planner.tree_extension(self._final_path(improved))  # once per session
+            to_insert = self._final_path(improved)
+            if config.remove_redundant_nodes:
+                to_insert = compress_collinear_certified(
+                    planner.env,
+                    to_insert,
+                    planner.constraint_provider if planner.has_path_constraints else None,
+                    should_stop=planner._planning_expired,
+                )
+            planner.tree_extension(to_insert)  # once per session
             self.stats["reinsert_s"] += time.perf_counter() - t0

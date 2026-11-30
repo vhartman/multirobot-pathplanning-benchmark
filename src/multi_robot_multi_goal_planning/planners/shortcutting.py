@@ -43,7 +43,8 @@ def single_mode_shortcut(env: BaseProblem, path: List[State], max_iter: int = 10
         env, path, 0.05, env.collision_resolution, env.collision_tolerance, constraints,
     ) if nonlinear else interpolate_path(path, 0.05))
 
-    costs = [path_cost(new_path, env.cost)]
+    cur_cost = path_cost(new_path, env.cost)
+    costs = [cur_cost]
     times = [0.0]
 
     start_time = time.time()
@@ -351,7 +352,8 @@ def robot_mode_shortcut(
             constraints.for_mode(state.mode).has_nonlinear for state in new_path
         ])]
     
-    costs = [path_cost(new_path, env.cost)]
+    cur_cost = path_cost(new_path, env.cost)
+    costs = [cur_cost]
     times = [0.0]
 
     cnt = 0
@@ -545,19 +547,44 @@ def robot_mode_shortcut(
 
         path_element = _shortcut_candidate(env, new_path, i, j, robots_to_shortcut,
                                           indices=active_indices)
+        def _split_tree(fail_idx):
+            if not from_tree:
+                return
+            if proposer is not None:
+                proposer.collision(proposal, fail_idx)
+            else:
+                nonlocal tree_serial
+                tr, ti, tj = tree_last
+                if fail_idx is not None and ti < fail_idx < tj:
+                    for lo_s, hi_s in ((ti, fail_idx), (fail_idx, tj)):
+                        if hi_s - lo_s >= 2:
+                            heapq.heappush(tree_heap, (-(hi_s - lo_s), random.random(), tree_serial, tr, lo_s, hi_s))
+                            tree_serial += 1
+
         interval_nonlinear = (has_nonlinear
                               and nonlinear_prefix[j + 1] != nonlinear_prefix[i])
         if interval_nonlinear:
             selected = (active_indices if active_indices is not None else
                         [idx for r in robots_to_shortcut for idx in env.robot_idx[env.robots[r]]])
+            proj_fail = []
             path_element = project_segment(
                 constraints, path_element, selected, nonlinear_projection,
                 should_stop=stopped,
+                state_valid_fn=env.is_collision_free,
+                recursive_midpoint=True,
+                failure_out=proj_fail,
             )
             if path_element is None:
-                stats['projection'] += 1
-                if coordinate_proposer is not None:
-                    coordinate_proposer.feedback('constraint')
+                if proj_fail and proj_fail[0] == "collision":
+                    cnt += 1
+                    stats["checked"] += 1
+                    if coordinate_proposer is not None:
+                        coordinate_proposer.feedback('collision')
+                    _split_tree(i + proj_fail[1])
+                else:
+                    stats['projection'] += 1
+                    if coordinate_proposer is not None:
+                        coordinate_proposer.feedback('constraint')
                 continue
         # Evaluate the polyline retained after projection.
         improvement = (path_cost(new_path[i:j + 1], env.cost)
@@ -571,6 +598,7 @@ def robot_mode_shortcut(
         valid = (segment_satisfied(
             constraints, path_element, resolution,
             should_stop=stopped,
+            vertices_checked=True,
         ) if interval_nonlinear else
             constraints is None or constraints.path_satisfied(path_element))
         if not valid:
@@ -599,6 +627,7 @@ def robot_mode_shortcut(
             stats['accepted_nonlinear'] += int(interval_nonlinear)
             for k in range(j - i + 1):
                 new_path[i + k].q = path_element[k].q
+            cur_cost -= improvement
 
             if gains is not None and not from_tree:
                 runs_acc[sel_r][sel_run] += 1
@@ -610,21 +639,11 @@ def robot_mode_shortcut(
                             gains[rr][k] = max(
                                 0.0, run_gain(rr, lo_k, hi_k)
                             )
-        elif from_tree and proposer is not None:
-            proposer.collision(proposal, fail_k)
         elif from_tree:
-            # split the colliding interval at the located failing edge; both sides remain
-            # eligible because the observed collision lies between them. Without a located
-            # edge the interval is dropped -- no midpoint refinement.
-            tr, ti, tj = tree_last
-            if fail_k is not None and ti < fail_k < tj:
-                for lo, hi in ((ti, fail_k), (fail_k, tj)):
-                    if hi - lo >= 2:
-                        heapq.heappush(tree_heap, (-(hi - lo), random.random(), tree_serial, tr, lo, hi))
-                        tree_serial += 1
+            _split_tree(fail_k)
         current_time = time.monotonic()
         times.append(current_time - start_time)
-        costs.append(path_cost(new_path, env.cost))
+        costs.append(cur_cost)
 
     if statistics is not None:
         statistics.update(stats)
@@ -639,37 +658,111 @@ def robot_mode_shortcut(
 
 
 def damped_shortcut_chunk(env: BaseProblem, path: List[State], proposals: int, steps=(1.0, 0.5, 0.25),
-                          resolution=None, tolerance=None):
-    """`proposals` damped single-robot shortcuts on a path with duplicated mode switches.
+                          resolution=None, tolerance=None, *,
+                          constraints=None, nonlinear_projection: str = "backtracking",
+                          should_stop: Optional[Callable[[], bool]] = None,
+                          deadline: Optional[float] = None):
+    """`proposals` damped shortcuts on a path with duplicated mode switches.
 
-    A proposal picks a robot, a run in which that robot's task does not change, and two indices in it. The robot's
-    coordinates between them are moved a fraction alpha of the way from the current sub-path to its straight-line
-    version (alpha = 1 is the ordinary shortcut); the first alpha in `steps` that lowers the cost and is collision
-    free is applied. The endpoints and all other robots stay as they are. A straight shortcut is all or nothing;
-    when it collides, a damped one can still move the robot part of the way.
+    A proposal picks a robot (or equality-coupled mechanism subset when
+    constrained), a compatible run in which its owning robots' tasks do not
+    change, and two indices in it. The selected coordinates between them are
+    moved a fraction alpha of the way from the current sub-path to its
+    straight-line version (alpha = 1 is the ordinary shortcut); on nonlinear
+    intervals each candidate is projected back onto the constraint manifold and
+    edge-verified before collision checking. The first alpha in `steps` that
+    lowers the cost and is valid is applied.
 
-    Candidates are only collision checked: not for problems with constraints.
     Returns (path, cost reduction, number of accepted proposals).
     """
     path = list(path)
-    runs = [constant_task_runs(path, r) for r in range(len(env.robots))]
+    def stopped():
+        return ((deadline is not None and time.monotonic() >= deadline)
+                or (should_stop is not None and should_stop()))
+
+    if constraints is None:
+        runs = [constant_task_runs(path, r) for r in range(len(env.robots))]
+        gain, accepted = 0.0, 0
+        for _ in range(proposals):
+            if stopped():
+                break
+            r = random.randrange(len(env.robots))
+            if not runs[r]:
+                continue
+            lo, hi = random.choice(runs[r])
+            i = random.randint(lo, hi - 2)
+            j = random.randint(i + 2, hi)
+            old = path[i:j + 1]
+            straight = _shortcut_candidate(env, path, i, j, (r,))
+            old_cost = path_cost(old, env.cost)
+            if path_cost(straight, env.cost) >= old_cost - 1e-9:
+                continue
+            idx = np.asarray(env.robot_idx[env.robots[r]], dtype=int)
+            old_flat = [s.q.state() for s in old]
+            straight_flat = [s.q.state() for s in straight]
+            for alpha in steps:
+                if alpha >= 1.0:
+                    candidate = straight
+                else:
+                    candidate = []
+                    for k, s in enumerate(old):
+                        flat = old_flat[k].copy()
+                        flat[idx] = (1.0 - alpha) * old_flat[k][idx] + alpha * straight_flat[k][idx]
+                        candidate.append(State(s.q.from_flat(flat), s.mode))
+                new_cost = path_cost(candidate, env.cost)
+                if new_cost >= old_cost - 1e-9:
+                    continue
+                if env.is_path_collision_free(candidate, resolution=resolution, tolerance=tolerance,
+                                              check_start_and_end=False):
+                    path[i:j + 1] = candidate
+                    gain += old_cost - new_cost
+                    accepted += 1
+                    break
+        return path, gain, accepted
+
+    # Constrained path: propose equality-coupled mechanism subsets so shared
+    # affine equalities remain intact, then project nonlinear sub-segments.
+    has_nonlinear = any(constraints.for_mode(s.mode).has_nonlinear for s in path)
+    if has_nonlinear:
+        nonlinear_prefix = np.r_[0, np.cumsum([
+            constraints.for_mode(s.mode).has_nonlinear for s in path
+        ])]
+    atoms, atom_robots = shortcut_atoms(env, path)
+    tasks = np.asarray([s.mode.task_ids for s in path], dtype=int)
+    n_atoms = len(atoms)
+    if n_atoms == 0:
+        return path, 0.0, 0
+    res_check = env.collision_resolution if resolution is None else resolution
+    tol_check = env.collision_tolerance if tolerance is None else tolerance
+
     gain, accepted = 0.0, 0
     for _ in range(proposals):
-        r = random.randrange(len(env.robots))
-        if not runs[r]:
+        if stopped():
+            break
+        size = random.randint(1, n_atoms)
+        chosen = random.sample(range(n_atoms), size)
+        selected = sorted({idx for a in chosen for idx in atoms[a]})
+        robots = sorted({r for a in chosen for r in atom_robots[a]})
+        signatures = tasks[:, robots]
+        changes = np.flatnonzero(np.any(signatures[1:] != signatures[:-1], axis=1)) + 1
+        boundaries = [0, *changes.tolist(), len(tasks)]
+        runs = [(a, b - 1) for a, b in zip(boundaries[:-1], boundaries[1:]) if b - a >= 3]
+        if not runs:
             continue
-        lo, hi = random.choice(runs[r])
+        lo, hi = random.choice(runs)
         i = random.randint(lo, hi - 2)
         j = random.randint(i + 2, hi)
         old = path[i:j + 1]
-        straight = _shortcut_candidate(env, path, i, j, (r,))
+        straight = _shortcut_candidate(env, path, i, j, indices=selected)
         old_cost = path_cost(old, env.cost)
-        if path_cost(straight, env.cost) >= old_cost - 1e-9:
-            continue
-        idx = np.asarray(env.robot_idx[env.robots[r]], dtype=int)
+        idx = np.asarray(selected, dtype=int)
         old_flat = [s.q.state() for s in old]
         straight_flat = [s.q.state() for s in straight]
+        interval_nonlinear = (has_nonlinear
+                              and nonlinear_prefix[j + 1] != nonlinear_prefix[i])
         for alpha in steps:
+            if stopped():
+                break
             if alpha >= 1.0:
                 candidate = straight
             else:
@@ -678,10 +771,25 @@ def damped_shortcut_chunk(env: BaseProblem, path: List[State], proposals: int, s
                     flat = old_flat[k].copy()
                     flat[idx] = (1.0 - alpha) * old_flat[k][idx] + alpha * straight_flat[k][idx]
                     candidate.append(State(s.q.from_flat(flat), s.mode))
+            if interval_nonlinear:
+                candidate = project_segment(
+                    constraints, candidate, selected, nonlinear_projection,
+                    should_stop=stopped,
+                    state_valid_fn=env.is_collision_free,
+                    recursive_midpoint=(alpha >= 1.0),
+                )
+                if candidate is None:
+                    continue
             new_cost = path_cost(candidate, env.cost)
-            if new_cost >= old_cost - 1e-9:
+            if not np.isfinite(new_cost) or new_cost >= old_cost - 1e-9:
                 continue
-            if env.is_path_collision_free(candidate, resolution=resolution, tolerance=tolerance,
+            valid = (segment_satisfied(
+                constraints, candidate, res_check,
+                should_stop=stopped, vertices_checked=True,
+            ) if interval_nonlinear else constraints.path_satisfied(candidate))
+            if not valid:
+                continue
+            if env.is_path_collision_free(candidate, resolution=res_check, tolerance=tol_check,
                                           check_start_and_end=False):
                 path[i:j + 1] = candidate
                 gain += old_cost - new_cost
@@ -710,3 +818,98 @@ def remove_interpolated_nodes(path: List[State], tolerance=1e-15) -> List[State]
     # Without recertifying the merged edge, preserving all checked edges is the
     # only correctness-preserving behavior.
     return list(path)
+
+
+def compress_collinear_certified(
+    env: BaseProblem,
+    path: List[State],
+    constraint_provider=None,
+    tol: float = 1e-8,
+    should_stop: Optional[Callable[[], bool]] = None,
+) -> List[State]:
+    """Collapse collinear same-mode sub-runs when the merged edge passes validation.
+
+    Preserves mode boundaries and all non-collinear vertices. A merged edge is
+    accepted only if it passes collision checking (and nonlinear edge checking
+    when applicable) at the environment's configured resolution and tolerance.
+    """
+    if len(path) <= 2:
+        return list(path)
+
+    out: List[State] = [path[0]]
+    n = len(path)
+    i = 0
+    while i < n - 1:
+        if should_stop is not None and should_stop():
+            out.extend(path[i + 1 :])
+            return out
+        mode = path[i].mode
+        if path[i + 1].mode != mode:
+            out.append(path[i + 1])
+            i += 1
+            continue
+
+        # Find the end of the current same-mode run.
+        run_end = i + 1
+        while run_end + 1 < n and path[run_end + 1].mode == mode:
+            run_end += 1
+
+        # Greedily collapse maximal collinear segments within [i, run_end].
+        cur = i
+        active = (
+            constraint_provider.for_mode(mode)
+            if constraint_provider is not None
+            else None
+        )
+        while cur < run_end:
+            q0 = path[cur].q.state()
+            nxt = cur + 1
+            # Skip exact duplicates within the same mode.
+            while nxt < run_end and np.max(np.abs(path[nxt].q.state() - q0)) <= tol:
+                nxt += 1
+            if nxt == cur + 1 and np.max(np.abs(path[nxt].q.state() - q0)) <= tol:
+                cur = nxt
+                continue
+            d0 = path[nxt].q.state() - q0
+            d0_norm_sq = float(np.dot(d0, d0))
+            last = nxt
+            if d0_norm_sq > 0.0:
+                prev_proj = 1.0
+                cand = nxt + 1
+                while cand <= run_end:
+                    qc = path[cand].q.state()
+                    diff = qc - q0
+                    proj = float(np.dot(diff, d0)) / d0_norm_sq
+                    if proj < prev_proj - tol:
+                        break
+                    err = np.max(np.abs(diff - proj * d0))
+                    if err > tol:
+                        break
+                    prev_proj = proj
+                    last = cand
+                    cand += 1
+
+            if last > cur + 1:
+                if should_stop is not None and should_stop():
+                    out.extend(path[cur + 1 :])
+                    return out
+                q_a, q_b = path[cur].q, path[last].q
+                ok = True
+                if active is not None and active.has_nonlinear:
+                    ok = active.edge_satisfied(
+                        q_a, q_b, should_stop=should_stop, endpoints_checked=True
+                    )
+                if ok:
+                    ok = env.is_edge_collision_free(q_a, q_b, mode)
+                if ok:
+                    out.append(path[last])
+                    cur = last
+                    continue
+                # Merged edge failed recertification: retain the original edges.
+                out.extend(path[cur + 1 : last + 1])
+                cur = last
+            else:
+                out.append(path[last])
+                cur = last
+        i = run_end
+    return out
