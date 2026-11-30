@@ -306,6 +306,11 @@ def delete_visual_only_frames(C):
 
 
 class rai_env(BaseProblem):
+    supports_partial_collision_checks = True
+    _last_fk_C = None
+    _last_fk_q = None
+    _collision_checker = None
+
     def frame_positions(self, frame_names):
         """Return private forward kinematics for robot-fixed workspace frames."""
         from multi_robot_multi_goal_planning.problems.rai.forward_kinematics import RaiFramePositions
@@ -386,8 +391,8 @@ class rai_env(BaseProblem):
         }
 
     def __deepcopy__(self, memo):
-        if getattr(self, "_mujoco_collision_checker", None) is not None:
-            raise NotImplementedError("Disable the MuJoCo bridge before copying an environment")
+        if getattr(self, "_collision_checker", None) is not None:
+            raise NotImplementedError("Disable the collision bridge before copying an environment")
 
         # Save the C attribute
         C = self.C
@@ -475,7 +480,29 @@ class rai_env(BaseProblem):
 
 
 
+    def set_joint_state_cached(
+        self, q_vec: NDArray, mode: Optional[Mode] = None
+    ) -> None:
+        """Set mode and joint state on self.C, skipping redundant FK if unchanged."""
+        if mode is not None:
+            self.set_to_mode(mode)
+        last_q = getattr(self, "_last_fk_q", None)
+        if (
+            getattr(self, "_last_fk_C", None) is self.C
+            and last_q is not None
+            and last_q.shape == q_vec.shape
+            and np.array_equal(q_vec, last_q)
+        ):
+            return
+        self.C.setJointState(q_vec)
+        self._last_fk_C = self.C
+        if last_q is None or last_q.shape != q_vec.shape:
+            self._last_fk_q = np.array(q_vec, dtype=float, copy=True)
+        else:
+            np.copyto(last_q, q_vec)
+
     def show_config(self, q: Configuration, blocking: bool = True):
+        self._last_fk_C = None
         self.C.setJointState(q.state())
         self.C.view(blocking)
 
@@ -484,22 +511,28 @@ class rai_env(BaseProblem):
         self.C.view(blocking)
 
     def set_collision_backend(self, backend="rai", *, plain_boxes=False):
-        """Select RAI or the optional MuJoCo collision bridge.
+        """Select RAI, MuJoCo, or CoMotion for collision queries.
 
-        Tasks and constraints retain their environment implementations.
-        Collision queries use MuJoCo only.
-        Re-select MuJoCo after changing C_base or task actions.
-        plain_boxes explicitly approximates rounded boxes without editing C_base.
+        RAI still evaluates task constraints and their Jacobians. Re-select the
+        backend after changing geometry or task actions. CoMotion requires
+        supported primitives in the source; it never approximates geometry.
+        plain_boxes applies only to the MuJoCo bridge.
         """
         if backend == "rai":
-            self._mujoco_collision_checker = None
+            self._collision_checker = None
         elif backend == "mujoco":
             from ..mujoco.rai_scene import RaiMujocoScene
             checker = RaiMujocoScene(self, plain_boxes=plain_boxes)
-            self._mujoco_collision_checker = checker
+            self._collision_checker = checker
+        elif backend == "comotion":
+            if plain_boxes:
+                raise ValueError("Define sharp boxes in the source scene before exporting to CoMotion")
+            from ..comotion.from_rai import export_rai_scene
+            from ..comotion.scene import CoMotionScene
+            self._collision_checker = CoMotionScene(export_rai_scene(self))
         else:
-            raise ValueError("Collision backend must be 'rai' or 'mujoco'")
-        return getattr(self, "_mujoco_collision_checker", None)
+            raise ValueError("Collision backend must be 'rai', 'mujoco', or 'comotion'")
+        return getattr(self, "_collision_checker", None)
 
     def _collision_free_with_exclusions(self, tolerance):
         """Check the current configuration, omitting explicit shape pairs."""
@@ -522,7 +555,7 @@ class rai_env(BaseProblem):
         m: Optional[Mode],
         collision_tolerance: Optional[float] = None,
     ) -> bool:
-        checker = getattr(self, "_mujoco_collision_checker", None)
+        checker = getattr(self, "_collision_checker", None)
         if checker is not None:
             return checker.valid(q, m, collision_tolerance)
 
@@ -533,8 +566,12 @@ class rai_env(BaseProblem):
         # self.C.setJointState(q)
 
         if q is not None:
-            self.set_to_mode(m)
-            self.C.setJointState(q.state())
+            if m is not None:
+                self.set_to_mode(m)
+            if getattr(self, "_last_fk_C", None) is self.C:
+                self.set_joint_state_cached(q.state(), None)
+            else:
+                self.C.setJointState(q.state())
 
         # self.C.view()
 
@@ -567,7 +604,7 @@ class rai_env(BaseProblem):
         collision_tolerance: Optional[float] = None,
         set_mode: bool = True,
     ) -> bool:
-        checker = getattr(self, "_mujoco_collision_checker", None)
+        checker = getattr(self, "_collision_checker", None)
         if checker is not None:
             return checker.valid(q, m, collision_tolerance, set_mode=set_mode)
 
@@ -581,6 +618,7 @@ class rai_env(BaseProblem):
             if set_mode:
                 self.set_to_mode(m)
             self.C.setJointState(q)
+            self._last_fk_C = None
 
         # self.C.view()
 
@@ -623,7 +661,7 @@ class rai_env(BaseProblem):
         Other movable robots (including their attachments) are ignored. This is
         a necessary-condition check, not a full configuration collision check.
         """
-        checker = getattr(self, "_mujoco_collision_checker", None)
+        checker = getattr(self, "_collision_checker", None)
         if checker is not None:
             return checker.valid(q, m, collision_tolerance, set_mode=set_mode, robots=r)
 
@@ -634,7 +672,10 @@ class rai_env(BaseProblem):
             raise ValueError("Unknown robot in partial collision query")
         if set_mode:
             self.set_to_mode(m)
-        self.C.setJointState(q)
+        if getattr(self, "_last_fk_C", None) is self.C:
+            self.set_joint_state_cached(q, None)
+        else:
+            self.C.setJointState(q)
         self.C.computeCollisions()
         if self.C.getCollisionFree():
             return True
@@ -707,6 +748,12 @@ class rai_env(BaseProblem):
         # if N == 0:
         #     return True
 
+        checker = getattr(self, "_collision_checker", None)
+        if checker is not None and hasattr(checker, "edge_valid"):
+            return checker.edge_valid(
+                q1.state(), q2.state(), m, N, N_start, N_max, include_endpoints, tolerance
+            )
+
         idx = generate_binary_search_indices(N)
 
         is_collision_free = self.is_collision_free_np
@@ -767,9 +814,10 @@ class rai_env(BaseProblem):
         # When an explicit config is provided the caller manages its own state,
         # so we must not skip the call or mutate self.prev_mode.
         if config is None:
-            if m == self.prev_mode:
+            if use_cached and m is self.prev_mode:
                 return
             self.prev_mode = m
+            self._last_fk_C = None
 
         if use_cached and m in self.C_cache and config is None:
             # Note: the cache is built from C_base (collision geometry).
@@ -912,6 +960,7 @@ class rai_env(BaseProblem):
             self.set_to_mode(path[i].mode)
             for k in range(len(self.robots)):
                 q = path[i].q[k]
+                self._last_fk_C = None
                 self.C.setJointState(q, get_robot_joints(self.C, self.robots[k]))
 
                 # print(q)

@@ -1595,10 +1595,12 @@ class rai_ur10_arm_box_rearrangement_env(SequenceMixin, rai_env):
 class rai_ur10_box_pile_cleanup_env(SequenceMixin, rai_env):
     def __init__(self, num_boxes=9, make_many_handover_poses: bool = False):
         if not make_many_handover_poses:
-            self.C, keyframes = rai_config.make_box_pile_env(num_boxes=num_boxes)
+            self.C, keyframes = rai_config.make_box_pile_env(
+                num_boxes=num_boxes, sequential=True)
         else:
             self.C, keyframes = rai_config.make_box_pile_env(
-                num_boxes=num_boxes, compute_multiple_keyframes=make_many_handover_poses
+                num_boxes=num_boxes, compute_multiple_keyframes=make_many_handover_poses,
+                sequential=True,
             )
 
         self.robots = ["a1_", "a2_"]

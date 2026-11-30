@@ -32,6 +32,7 @@ from ...core.constraints import (
     AffineConfigurationSpaceInequalityConstraint,
     RelativeAffineTaskSpaceEqualityConstraint,
     AffineTaskSpaceEqualityConstraint,
+    AffineTaskSpaceInequalityConstraint,
     AffineConfigurationSpaceEqualityConstraint,
     AffineFrameOrientationConstraint,
     AffineRelativeFrameOrientationConstraint,
@@ -887,10 +888,10 @@ class rai_rfl_two_only(SequenceMixin, rai_env):
     ("rai.rfl_upright_four_obj", {"orientation_constraint": True, "num_objs": 4, "interleave": False}),
 ])
 class rai_rfl(SequenceMixin, rai_env):
-    def __init__(self, orientation_constraint=False, num_objs=4, interleave=True):
+    def __init__(self, orientation_constraint=False, num_objs=4, interleave=True, sharp_boxes=False):
         if num_objs not in (1, 2, 3, 4):
             raise ValueError("num_objs must be between 1 and 4")
-        self.C, [k1, k2, k3, k4] = rai_config.make_four_arms_on_a_gantry()
+        self.C, [k1, k2, k3, k4] = rai_config.make_four_arms_on_a_gantry(sharp_boxes=sharp_boxes)
 
         self.robots = ["a1", "a2", "a3", "a4"]
         rai_env.__init__(self)
@@ -905,20 +906,6 @@ class rai_rfl(SequenceMixin, rai_env):
         rhs_constraint = np.zeros((2, 1))
 
         self.constraints = [AffineConfigurationSpaceEqualityConstraint(lhs_constraint, rhs_constraint)]
-
-        # we dont want the arms to cross each other
-        ineq_A1 = np.zeros((2, 4*9), dtype=int)
-        ineq_A1[0, [1, 10]] = [1, -1] # y1 - y2 < 0
-        ineq_A1[1, [19, 28]] = [1, -1] # y3 - y4 < 0
-        ineq_B1 = np.zeros((2, 1))
-        self.constraints += [AffineConfigurationSpaceInequalityConstraint(ineq_A1, ineq_B1)]
-
-        # we dont want the gantries to cross each other
-        ineq_A2 = np.zeros((1, 4*9), dtype=int)
-        ineq_A2[0, [0, 18]] = [1, -1] # x1 - x3 < -2
-        ineq_B2 = np.zeros((1, 1))
-        ineq_B2[0] = 2.0 # coordinates of gantries are in different reference frames, that have a distance of 2.0 m
-        self.constraints += [AffineConfigurationSpaceInequalityConstraint(ineq_A2, ineq_B2)]
 
         # we dont want the arms to cross each other
         ineq_A1 = np.zeros((2, 4*9), dtype=int)
@@ -1184,10 +1171,21 @@ class rai_keep_single_stick_on_ground(SequenceMixin, rai_env):
     ("rai.dual_stick_upright", {}),
     ("rai.dual_stick", {"stick_upright": False}),
     ("rai.dual_stick_clutter", {"clutter": True}),
+    ("rai.dual_stick_clutter_long", {"clutter": True, "num_waypoints": 6, "clutter_seed": 42}),
+    ("rai.dual_stick_maze", {"maze": True, "num_waypoints": 2}),
+    ("rai.dual_stick_maze_long", {"maze": True, "num_waypoints": 4}),
 ])
 class rai_keep_dual_stick_on_ground(SequenceMixin, rai_env):
-    def __init__(self, stick_upright=True, ineq_orientation_constraint=False, clutter=False):
-        self.C, r1_keyframes, r2_keyframes = rai_config.make_dual_arm_stick_env(clutter=clutter)
+    def __init__(self, stick_upright=True, ineq_orientation_constraint=False, clutter=False,
+                 num_waypoints=2, clutter_seed=None, maze=False):
+        if maze:
+            self.C, r1_keyframes, r2_keyframes = rai_config.make_dual_arm_stick_maze_env(
+                num_waypoints=num_waypoints
+            )
+        else:
+            self.C, r1_keyframes, r2_keyframes = rai_config.make_dual_arm_stick_env(
+                clutter=clutter, num_waypoints=num_waypoints, clutter_seed=clutter_seed
+            )
         # self.C.view(True)
 
         self.robots = ["a1", "a2"]
@@ -1212,41 +1210,18 @@ class rai_keep_dual_stick_on_ground(SequenceMixin, rai_env):
         if ineq_orientation_constraint:
             raise NotImplementedError("inequality orientation constraints are not implemented")
 
-        self.tasks = [
-            # joint
-            Task(
-                "r1_1",
-                ["a1"],
-                SingleGoal(r1_keyframes[0]),
-            ),
-            Task(
-                "r1_2",
-                ["a1"],
-                SingleGoal(r1_keyframes[1]),
-                constraints=r1_constraints
-            ),
-            Task(
-                "r2_1",
-                ["a2"],
-                SingleGoal(r2_keyframes[0]),
-            ),
-            Task(
-                "r2_2",
-                ["a2"],
-                SingleGoal(r2_keyframes[1]),
-                constraints=r2_constraints
-            ),
-            # terminal mode
-            Task(
-                "terminal",
-                self.robots,
-                SingleGoal(home_pose),
-            ),
-        ]
-        
-        self.sequence = self._make_sequence_from_names(
-            ["r1_1", "r2_1", "r1_2", "r2_2", "terminal"]
-        )
+        tasks = []
+        seq_names = []
+        for idx, (kf1, kf2) in enumerate(zip(r1_keyframes, r2_keyframes), start=1):
+            c1 = r1_constraints if idx > 1 else []
+            c2 = r2_constraints if idx > 1 else []
+            tasks.append(Task(f"r1_{idx}", ["a1"], SingleGoal(kf1), constraints=c1))
+            tasks.append(Task(f"r2_{idx}", ["a2"], SingleGoal(kf2), constraints=c2))
+            seq_names.extend([f"r1_{idx}", f"r2_{idx}"])
+        tasks.append(Task("terminal", self.robots, SingleGoal(home_pose)))
+        seq_names.append("terminal")
+        self.tasks = tasks
+        self.sequence = self._make_sequence_from_names(seq_names)
 
         self.collision_tolerance = 0.01
         self.collision_resolution = 0.005
@@ -1391,16 +1366,16 @@ class CarrierOpenArmSorting(SequenceMixin, rai_env):
     OpenArm models are bundled; openarm_dir optionally selects another model directory.
     """
     @classmethod
-    def from_goal_snapshot(cls, name, goals):
+    def from_goal_snapshot(cls, name, goals, *, sharp_boxes=False):
         """Restore a registered carrier scene without recomputing its IK sets."""
         if name not in CARRIER_OPENARM_VARIANTS:
             raise ValueError(f'Unknown carrier scene: {name}')
-        return cls(**CARRIER_OPENARM_VARIANTS[name], goal_snapshot=goals)
+        return cls(**CARRIER_OPENARM_VARIANTS[name], goal_snapshot=goals, sharp_boxes=sharp_boxes)
 
     def __init__(self, openarm_dir=None, layout='around', num_keyframes=8, keyframe_seed=31,
                  boxes_per_stack=4, scatter_seed=7, goal_snapshot=None,
                  num_carriers=1, carrier_spacing=1.8, carry_constraint=None,
-                 max_tilt_degrees=20.):
+                 max_tilt_degrees=20., sharp_boxes=False):
         if carry_constraint not in (None, 'upright', 'tilt'):
             raise ValueError('carry_constraint must be None, upright, or tilt')
         if not np.isfinite(max_tilt_degrees) or not 0 < max_tilt_degrees < 180:
@@ -1410,10 +1385,10 @@ class CarrierOpenArmSorting(SequenceMixin, rai_env):
         self.num_carriers = num_carriers
         self.carrier_spacing = carrier_spacing
         self.C = rai_config.make_carrier_openarm_scene(openarm_dir,
-            num_carriers=num_carriers, carrier_spacing=carrier_spacing)
+            num_carriers=num_carriers, carrier_spacing=carrier_spacing, sharp_boxes=sharp_boxes)
         assignments = rai_config.add_carrier_sorting_objects(self.C, layout,
             boxes_per_stack=boxes_per_stack, scatter_seed=scatter_seed,
-            num_carriers=num_carriers, carrier_spacing=carrier_spacing)
+            num_carriers=num_carriers, carrier_spacing=carrier_spacing, sharp_boxes=sharp_boxes)
         self.layout = layout
         self.num_keyframes = num_keyframes
         self.keyframe_seed = keyframe_seed
