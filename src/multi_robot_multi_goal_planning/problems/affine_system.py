@@ -1,6 +1,110 @@
 """Equality projection with rejection against inequalities and bounds."""
+import math
 import numpy as np
 from copy import copy
+from numba import njit
+
+
+@njit(cache=True, boundscheck=False)
+def _affine_satisfied_nb(x, lower, upper, A, b, G, h, tol):
+    n = lower.shape[0]
+    if x.shape[0] != n:
+        return False
+    for i in range(n):
+        xi = x[i]
+        if not math.isfinite(xi):
+            return False
+        if xi < lower[i] - tol or xi > upper[i] + tol:
+            return False
+    mA = A.shape[0]
+    for i in range(mA):
+        s = -b[i]
+        for j in range(n):
+            s += A[i, j] * x[j]
+        if s > tol or s < -tol:
+            return False
+    mG = G.shape[0]
+    for i in range(mG):
+        s = -h[i]
+        for j in range(n):
+            s += G[i, j] * x[j]
+        if s > tol:
+            return False
+    return True
+
+
+@njit(cache=True, boundscheck=False)
+def _affine_project_nb(x, origin, Z, lower, upper, A, b, G, h, tol, try_clip):
+    n = origin.shape[0]
+    if x.shape[0] != n:
+        return False, np.empty(0, dtype=np.float64)
+    for i in range(n):
+        if not math.isfinite(x[i]):
+            return False, np.empty(0, dtype=np.float64)
+    k = Z.shape[1]
+    cand = np.empty(n, dtype=np.float64)
+    if k == n:
+        # Unconstrained equality (Z == I): skip O(n^2) projection
+        for i in range(n):
+            cand[i] = x[i]
+    elif k == 0:
+        for i in range(n):
+            cand[i] = origin[i]
+    else:
+        dx = np.empty(n, dtype=np.float64)
+        for i in range(n):
+            dx[i] = x[i] - origin[i]
+        z0 = np.empty(k, dtype=np.float64)
+        for j in range(k):
+            s = 0.0
+            for i in range(n):
+                s += Z[i, j] * dx[i]
+            z0[j] = s
+        for i in range(n):
+            s = origin[i]
+            for j in range(k):
+                s += Z[i, j] * z0[j]
+            cand[i] = s
+    if _affine_satisfied_nb(cand, lower, upper, A, b, G, h, tol):
+        return True, cand
+    if try_clip:
+        clipped = np.empty(n, dtype=np.float64)
+        for i in range(n):
+            v = cand[i]
+            lo = lower[i]
+            hi = upper[i]
+            if v < lo:
+                v = lo
+            elif v > hi:
+                v = hi
+            clipped[i] = v
+        if _affine_satisfied_nb(clipped, lower, upper, A, b, G, h, tol):
+            return True, clipped
+    return False, cand
+
+
+@njit(cache=True, boundscheck=False)
+def _with_rhs_nb(pinv, A, rhs):
+    n = pinv.shape[0]
+    m = rhs.shape[0]
+    for i in range(m):
+        if not math.isfinite(rhs[i]):
+            return False, False, np.empty(0, dtype=np.float64)
+    origin = np.empty(n, dtype=np.float64)
+    for i in range(n):
+        s = 0.0
+        for j in range(m):
+            s += pinv[i, j] * rhs[j]
+        origin[i] = s
+    consistent = True
+    for i in range(m):
+        s = -rhs[i]
+        for j in range(n):
+            s += A[i, j] * origin[j]
+        if s > 1e-8 or s < -1e-8:
+            consistent = False
+            break
+    return True, consistent, origin
 
 
 class AffineSystem:
@@ -11,8 +115,8 @@ class AffineSystem:
         self.A, self.b = self._stack(equalities)
         self.G, self.h = self._stack(inequalities)
         self._G_ineq, self._h_ineq = self.G, self.h
-        self._lower = np.full(dimension, -np.inf)
-        self._upper = np.full(dimension, np.inf)
+        self._lower = np.full(dimension, -np.inf, dtype=np.float64)
+        self._upper = np.full(dimension, np.inf, dtype=np.float64)
         self._append_bounds(bounds)
         self._prepare_equalities()
 
@@ -46,17 +150,27 @@ class AffineSystem:
             self.pinv = np.zeros((dimension, 0))
             self.origin = np.zeros(dimension)
             self.Z = np.eye(dimension)
+        self.A = np.ascontiguousarray(self.A, dtype=np.float64)
+        self.b = np.ascontiguousarray(self.b, dtype=np.float64)
+        self.origin = np.ascontiguousarray(self.origin, dtype=np.float64)
+        self.Z = np.ascontiguousarray(self.Z, dtype=np.float64)
+        self._Z_is_eye = (len(self.A) == 0)
         self.consistent = bool(np.all(np.abs(self.A @ self.origin - self.b) <= 1e-8))
 
     def with_equality_rhs(self, rhs):
         """Reuse equality geometry when only the prescribed values change."""
-        rhs = np.asarray(rhs, dtype=float).reshape(-1)
-        if rhs.shape != self.b.shape or not np.all(np.isfinite(rhs)):
+        if type(rhs) is not np.ndarray or rhs.dtype != np.float64 or rhs.ndim != 1:
+            rhs = np.asarray(rhs, dtype=np.float64).reshape(-1)
+        if rhs.shape != self.b.shape:
+            raise ValueError("Invalid equality right-hand side")
+        rhs_copy = rhs.copy()
+        ok, consistent, origin = _with_rhs_nb(self.pinv, self.A, rhs_copy)
+        if not ok:
             raise ValueError("Invalid equality right-hand side")
         result = copy(self)
-        result.b = rhs.copy()
-        result.origin = self.pinv @ result.b
-        result.consistent = bool(np.all(np.abs(self.A @ result.origin - result.b) <= 1e-8))
+        result.b = rhs_copy
+        result.origin = origin
+        result.consistent = consistent
         return result
 
     def with_bounds(self, bounds):
@@ -77,47 +191,44 @@ class AffineSystem:
         return A, b
 
     def satisfied(self, x, tolerance=1e-8):
-        x = np.asarray(x, dtype=float).reshape(-1)
-        if x.shape != (self.dimension,) or not np.isfinite(x).all():
-            return False
-        if np.any(x < self._lower - tolerance) or np.any(x > self._upper + tolerance):
-            return False
-        if len(self.A) and np.any(np.abs(self.A @ x - self.b) > tolerance):
-            return False
-        if len(self._G_ineq) and np.any(self._G_ineq @ x - self._h_ineq > tolerance):
-            return False
-        return True
+        if type(x) is not np.ndarray or x.dtype != np.float64 or x.ndim != 1:
+            x = np.asarray(x, dtype=np.float64).reshape(-1)
+        return _affine_satisfied_nb(
+            x, self._lower, self._upper, self.A, self.b,
+            self._G_ineq, self._h_ineq, float(tolerance),
+        )
 
     def project(self, x):
         """Project onto equalities; reject if inequalities or bounds are violated."""
-        x = np.asarray(x, dtype=float).reshape(-1)
-        if not self.consistent or x.shape != (self.dimension,) or not np.all(np.isfinite(x)):
+        if not self.consistent:
             return None
-        z0 = self.Z.T @ (x - self.origin)
-        candidate = self.origin + self.Z @ z0
-        return candidate if self.satisfied(candidate) else None
+        if type(x) is not np.ndarray or x.dtype != np.float64 or x.ndim != 1:
+            x = np.asarray(x, dtype=np.float64).reshape(-1)
+        ok, candidate = _affine_project_nb(
+            x, self.origin, self.Z, self._lower, self._upper,
+            self.A, self.b, self._G_ineq, self._h_ineq, 1e-8, False,
+        )
+        return candidate if ok else None
 
     def project_feasible(self, x):
         """Repair a seed by Euclidean projection onto equalities and inequalities.
 
         This is not a random sampler. Return None on infeasibility or failure.
         """
-        from scipy.optimize import linprog, minimize
-
-        x = np.asarray(x, dtype=float).reshape(-1)
-        if not self.consistent or x.shape != (self.dimension,) or not np.all(np.isfinite(x)):
+        if not self.consistent:
             return None
-        z0 = self.Z.T @ (x - self.origin)
-        candidate = self.origin + self.Z @ z0
-        if self.satisfied(candidate):
+        if type(x) is not np.ndarray or x.dtype != np.float64 or x.ndim != 1:
+            x = np.asarray(x, dtype=np.float64).reshape(-1)
+        ok, candidate = _affine_project_nb(
+            x, self.origin, self.Z, self._lower, self._upper,
+            self.A, self.b, self._G_ineq, self._h_ineq, 1e-8, True,
+        )
+        if ok:
             return candidate
-        # If box projection preserves the affine constraints, it is also the
-        # exact Euclidean projection onto their intersection with the box.
-        clipped = np.clip(candidate, self._lower, self._upper)
-        if self.satisfied(clipped):
-            return clipped
-        if not len(z0):
+        if candidate.size == 0 or self.Z.shape[1] == 0:
             return None
+        from scipy.optimize import linprog, minimize
+        z0 = self.Z.T @ (x - self.origin)
         G, h = self.G @ self.Z, self.h - self.G @ self.origin
         constraints = {"type": "ineq", "fun": lambda z: h - G @ z,
                        "jac": lambda z: -G}

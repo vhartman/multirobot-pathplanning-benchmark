@@ -219,6 +219,9 @@ def compute_max_reduction(dists: NDArray) -> NDArray:
     return result
 
 
+_FLOAT64_DTYPE = np.dtype(np.float64)
+
+
 class NpConfiguration(Configuration):
     """
     Uses a numpy array to store all the separate agents states:
@@ -231,23 +234,19 @@ class NpConfiguration(Configuration):
         "_array_slice",
         "q",
         "_num_agents",
-        "_robot_state_optimized",
-    )  # , "robot_views"
+    )
 
     _array_slice: NDArray
     q: NDArray
     _num_agents: int
 
     def __init__(self, q: NDArray, _slice: List[Tuple[int, int]] | NDArray):
-        self._array_slice = np.array(_slice)
-        self.q = q.astype(np.float64)
-
-        self._num_agents = len(self._array_slice)
-
-        if self._num_agents == 1:
-            self._robot_state_optimized = self._robot_state_single
+        if isinstance(_slice, np.ndarray) and _slice.dtype == np.int64:
+            self._array_slice = _slice
         else:
-            self._robot_state_optimized = self._robot_state_multi
+            self._array_slice = np.array(_slice, dtype=np.int64)
+        self.q = q.copy() if (isinstance(q, np.ndarray) and q.dtype is _FLOAT64_DTYPE) else np.asarray(q, dtype=np.float64)
+        self._num_agents = len(self._array_slice)
 
     def num_agents(self) -> int:
         return self._num_agents
@@ -272,22 +271,23 @@ class NpConfiguration(Configuration):
         return cls(np.concatenate(q_list), slices)
 
     def from_flat(self, q: NDArray) -> "NpConfiguration":
-        assert q.shape == self.q.shape, "Shape mismatch"
-        return NpConfiguration(q, self._array_slice)  # __init__ copies the slices (np.array)
+        if q.shape != self.q.shape:
+            raise AssertionError("Shape mismatch")
+        obj = NpConfiguration.__new__(NpConfiguration)
+        obj._array_slice = self._array_slice
+        obj.q = q.copy() if q.dtype is _FLOAT64_DTYPE else q.astype(np.float64)
+        obj._num_agents = self._num_agents
+        return obj
 
     @classmethod
     def from_numpy(cls, arr: NDArray) -> "NpConfiguration":
         return cls(arr, [(0, len(arr))])
 
-    def _robot_state_single(self, ind: int) -> NDArray:
-        return self.q
-
-    def _robot_state_multi(self, ind: int) -> NDArray:
+    def robot_state(self, ind: int) -> NDArray:
+        if self._num_agents == 1:
+            return self.q
         start, end = self._array_slice[ind]
         return self.q[start:end]
-
-    def robot_state(self, ind: int) -> NDArray:
-        return self._robot_state_optimized(ind)
 
     def state(self) -> NDArray:
         return self.q

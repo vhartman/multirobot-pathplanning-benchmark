@@ -139,8 +139,8 @@ def project_backtracking(q, constraints, mode=None, env=None, max_iters=80,
         return r, J, raw_values
 
     def is_feasible(x_vec, raw_values):
-        if not system.satisfied(x_vec):
-            return False
+        # x_vec came directly from system.project_feasible(...), which already
+        # verified system.satisfied(x_vec).
         candidate = None
         for c, check, value in zip(nonlinear, residual_checks, raw_values):
             if check is not None:
