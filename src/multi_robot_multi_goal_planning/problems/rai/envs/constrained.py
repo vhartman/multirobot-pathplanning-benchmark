@@ -886,12 +886,16 @@ class rai_rfl_two_only(SequenceMixin, rai_env):
     ("rai.rfl_upright", {"orientation_constraint": True}),
     ("rai.rfl_upright_two_obj", {"orientation_constraint": True, "num_objs": 2}),
     ("rai.rfl_upright_four_obj", {"orientation_constraint": True, "num_objs": 4, "interleave": False}),
+    ("rai.rfl_upright_eight_obj", {"orientation_constraint": True, "num_objs": 8}),
 ])
 class rai_rfl(SequenceMixin, rai_env):
     def __init__(self, orientation_constraint=False, num_objs=4, interleave=True, sharp_boxes=False):
-        if num_objs not in (1, 2, 3, 4):
-            raise ValueError("num_objs must be between 1 and 4")
-        self.C, [k1, k2, k3, k4] = rai_config.make_four_arms_on_a_gantry(sharp_boxes=sharp_boxes)
+        if num_objs not in (1, 2, 3, 4, 8):
+            raise ValueError("num_objs must be 1, 2, 3, 4, or 8")
+        self.C, keyframes = rai_config.make_four_arms_on_a_gantry(
+            sharp_boxes=sharp_boxes, num_boxes=8 if num_objs == 8 else 4
+        )
+        k1, k2, k3, k4 = keyframes[:4]
 
         self.robots = ["a1", "a2", "a3", "a4"]
         rai_env.__init__(self)
@@ -1003,6 +1007,21 @@ class rai_rfl(SequenceMixin, rai_env):
                 ),
             ])
 
+        if num_objs == 8:
+            k5, k6, k7, k8 = keyframes[4:8]
+            for robot, idx, kf, obj in [
+                ("a1", "r1", k5, "obj4"),
+                ("a2", "r1", k6, "obj5"),
+                ("a3", "r2", k7, "obj6"),
+                ("a4", "r2", k8, "obj7"),
+            ]:
+                tag = f"{idx}_pick_{int(obj[3:])}"
+                ptag = f"{idx}_place_{int(obj[3:])}"
+                self.tasks.extend([
+                    Task(tag, [robot], SingleGoal(kf[0]), "pick", frames=[f"{robot}_ur_vacuum", obj]),
+                    Task(ptag, [robot], SingleGoal(kf[1]), "place", frames=["table", obj], constraints=get_additional_constraints(obj)),
+                ])
+
         self.tasks.append(
             Task(
                 "terminal",
@@ -1029,6 +1048,12 @@ class rai_rfl(SequenceMixin, rai_env):
             self.sequence = self._make_sequence_from_names(
                 ["r1_pick_0", "r1_place_0", "r1_pick_1", "r2_pick_0", "r1_place_1", "r2_place_0", "r2_pick_1", "r2_place_1", "terminal"]
             )
+        elif num_objs == 8:
+            self.sequence = self._make_sequence_from_names([
+                "r1_pick_0", "r1_place_0", "r1_pick_1", "r2_pick_0", "r1_place_1", "r2_place_0", "r2_pick_1", "r2_place_1",
+                "r1_pick_4", "r1_place_4", "r1_pick_5", "r2_pick_6", "r1_place_5", "r2_place_6", "r2_pick_7", "r2_place_7",
+                "terminal",
+            ])
 
         self.collision_tolerance = 0.01
         self.collision_resolution = 0.005

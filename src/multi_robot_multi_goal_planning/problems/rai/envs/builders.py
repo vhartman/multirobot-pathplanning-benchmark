@@ -5981,7 +5981,7 @@ def make_two_arms_on_a_gantry():
     return C, [k1, k2, k3, k4]
 
 
-def make_four_arms_on_a_gantry(*, sharp_boxes=False):
+def make_four_arms_on_a_gantry(*, sharp_boxes=False, num_boxes=4):
     robot_path = str(ASSET_ROOT / "models/rai/ur10/ur10_vacuum_upside_down.g")
 
     C = ry.Config()
@@ -6063,41 +6063,84 @@ def make_four_arms_on_a_gantry(*, sharp_boxes=False):
         )
         return pos
 
-    num_boxes = 4
-    cnt = 0
-    for k in range(d):
-        for j in range(w):
-            if k == 1 and j == 1:
-                continue
+    if num_boxes == 4:
+        cnt = 0
+        for k in range(d):
+            for j in range(w):
+                if k == 1 and j == 1:
+                    continue
 
-            axis = np.random.randn(3)
-            axis /= np.linalg.norm(axis)
+                axis = np.random.randn(3)
+                axis /= np.linalg.norm(axis)
 
-            pos = get_pos(j, k)
+                pos = get_pos(j, k)
 
+                C.addFrame("obj" + str(cnt)).setParent(floor).setShape(
+                    (ry.ST.box if sharp_boxes else ry.ST.ssBox),
+                    [size[0], size[1], size[2], 0.005],
+                ).setRelativePosition([pos[0], pos[1], pos[2]]).setMass(0.1).setColor(
+                    np.random.rand(3)
+                ).setContact(1).setJoint(ry.JT.rigid)
+
+                C.addFrame("goal" + str(cnt)).setParent(floor).setShape(
+                    ry.ST.box, [size[0], size[1], size[2], 0.005]
+                ).setRelativePosition(
+                    [get_pos(1, 1)[0], get_pos(1, 1)[1], cnt * size[2] * 1.1 + height]
+                ).setColor([0, 0, 0.1, 0.5]).setContact(0).setJoint(ry.JT.rigid)
+
+                boxes.append("obj" + str(cnt))
+                goals.append("goal" + str(cnt))
+
+                cnt += 1
+
+                if cnt == num_boxes:
+                    break
+
+            if cnt == num_boxes:
+                break
+    elif num_boxes == 8:
+        pickup_xy = [
+            (-0.55, -0.65),
+            (-0.55, 0.25),
+            (0.75, -0.65),
+            (0.75, 0.25),
+            (-0.55, -0.25),
+            (-0.55, 0.65),
+            (0.75, -0.25),
+            (0.75, 0.65),
+        ]
+        palette = [
+            [0.32, 0.60, 0.82],
+            [0.88, 0.52, 0.26],
+            [0.36, 0.72, 0.48],
+            [0.74, 0.46, 0.78],
+            [0.92, 0.74, 0.26],
+            [0.30, 0.74, 0.76],
+            [0.86, 0.38, 0.44],
+            [0.58, 0.64, 0.34],
+        ]
+        stack_xy = [(-0.08, -0.22), (0.28, 0.22)]
+        for cnt in range(8):
+            px, py = pickup_xy[cnt]
+            sx, sy = stack_xy[cnt // 4]
+            layer = cnt % 4
             C.addFrame("obj" + str(cnt)).setParent(floor).setShape(
                 (ry.ST.box if sharp_boxes else ry.ST.ssBox),
                 [size[0], size[1], size[2], 0.005],
-            ).setRelativePosition([pos[0], pos[1], pos[2]]).setMass(0.1).setColor(
-                np.random.rand(3)
+            ).setRelativePosition([px, py, height]).setMass(0.1).setColor(
+                palette[cnt]
             ).setContact(1).setJoint(ry.JT.rigid)
 
             C.addFrame("goal" + str(cnt)).setParent(floor).setShape(
                 ry.ST.box, [size[0], size[1], size[2], 0.005]
             ).setRelativePosition(
-                [get_pos(1, 1)[0], get_pos(1, 1)[1], cnt * size[2] * 1.1 + height]
+                [sx, sy, layer * size[2] * 1.1 + height]
             ).setColor([0, 0, 0.1, 0.5]).setContact(0).setJoint(ry.JT.rigid)
 
             boxes.append("obj" + str(cnt))
             goals.append("goal" + str(cnt))
-
-            cnt += 1
-
-            if cnt == num_boxes:
-                break
-
-        if cnt == num_boxes:
-            break
+    else:
+        raise ValueError(f"Unsupported num_boxes={num_boxes}")
 
     # C.view(True)
 
@@ -6176,12 +6219,13 @@ def make_four_arms_on_a_gantry(*, sharp_boxes=False):
         keyframes = solve_komo_problem(komo, 50, c_tmp, False, 3, -1.5)
         return keyframes
 
-    k1 = compute_rearrangment("a1_", "obj0", "goal0")
-    k2 = compute_rearrangment("a2_", "obj1", "goal1")
-    k3 = compute_rearrangment("a3_", "obj2", "goal2")
-    k4 = compute_rearrangment("a4_", "obj3", "goal3")
+    agent_prefixes = ["a1_", "a2_", "a3_", "a4_"]
+    keyframes = [
+        compute_rearrangment(agent_prefixes[i % 4], f"obj{i}", f"goal{i}")
+        for i in range(num_boxes)
+    ]
 
-    return C, [k1, k2, k3, k4]
+    return C, keyframes
 
 def make_husky_base_config():
     C = ry.Config()

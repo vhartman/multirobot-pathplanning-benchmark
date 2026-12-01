@@ -540,10 +540,15 @@ class UR5CabinetStocking(SequenceMixin, rai_env):
     [
         ("rai.ur5_three_arm_panel", {}),
         ("rai.ur5_three_arm_assembly", {"num_panels": 3, "mixed_tasks": True}),
+        ("rai.ur5_three_arm_carry", {"num_panels": 3, "three_arm_place": True}),
+        (
+            "rai.ur5_three_arm_assembly_carry",
+            {"num_panels": 3, "mixed_tasks": True, "three_arm_place": True},
+        ),
     ]
 )
 class UR5ThreeArmPanel(SequenceMixin, rai_env):
-    """Two arms lift a panel, a third joins, and a different pair places it.
+    """Two arms lift a panel, a third joins, and either a pair or all three place it.
 
     Single-arm and two-arm tasks constrain only the involved arms, leaving idle
     arms free. Only the synchronized three-arm handover/carry tasks and terminal
@@ -552,7 +557,12 @@ class UR5ThreeArmPanel(SequenceMixin, rai_env):
     """
 
     def __init__(
-        self, num_panels=2, max_tilt_degrees=20.0, keyframe_seed=31, mixed_tasks=False
+        self,
+        num_panels=2,
+        max_tilt_degrees=20.0,
+        keyframe_seed=31,
+        mixed_tasks=False,
+        three_arm_place=False,
     ):
         if num_panels not in (1, 2, 3):
             raise ValueError("num_panels must be 1, 2 or 3")
@@ -710,35 +720,52 @@ class UR5ThreeArmPanel(SequenceMixin, rai_env):
                 Task(f"join_{obj}", robots, SingleGoal(joined), constraints=[*ab, tilt])
             )
             bc = _relative_grasp(C, grippers[1], grippers[2])
-            carried = solve([0, 0.08, 1.08], [0, 1, 2], joined)
-            tasks.append(
-                Task(
-                    f"carry_three_{obj}",
-                    robots,
-                    SingleGoal(carried),
-                    "pick",
-                    frames=[grippers[1], obj],
-                    constraints=[*ab, *bc, tilt],
+            if three_arm_place:
+                place = solve(
+                    [0, 0, 0.7204 + (0.08 if mixed_tasks else 0.0) + i * 0.095],
+                    [0, 1, 2],
+                    joined,
                 )
-            )
-            C = _reparent(C, obj, grippers[1])
-            standby = carried.copy()
-            standby[indices[0]] = home[indices[0]]
-            place = solve(
-                [0, 0, 0.7204 + (0.08 if mixed_tasks else 0.0) + i * 0.095],
-                [1, 2],
-                standby,
-            )
-            tasks.append(
-                Task(
-                    f"place_{obj}",
-                    ["a2", "a3"],
-                    SingleGoal(place[bc_idx].copy()),
-                    "place",
-                    frames=["table", obj],
-                    constraints=[*bc, tilt],
+                tasks.append(
+                    Task(
+                        f"place_{obj}",
+                        robots,
+                        SingleGoal(place),
+                        "place",
+                        frames=["table", obj],
+                        constraints=[*ab, *bc, tilt],
+                    )
                 )
-            )
+            else:
+                carried = solve([0, 0.08, 1.08], [0, 1, 2], joined)
+                tasks.append(
+                    Task(
+                        f"carry_three_{obj}",
+                        robots,
+                        SingleGoal(carried),
+                        "pick",
+                        frames=[grippers[1], obj],
+                        constraints=[*ab, *bc, tilt],
+                    )
+                )
+                C = _reparent(C, obj, grippers[1])
+                standby = carried.copy()
+                standby[indices[0]] = home[indices[0]]
+                place = solve(
+                    [0, 0, 0.7204 + (0.08 if mixed_tasks else 0.0) + i * 0.095],
+                    [1, 2],
+                    standby,
+                )
+                tasks.append(
+                    Task(
+                        f"place_{obj}",
+                        ["a2", "a3"],
+                        SingleGoal(place[bc_idx].copy()),
+                        "place",
+                        frames=["table", obj],
+                        constraints=[*bc, tilt],
+                    )
+                )
             C = _reparent(C, obj, "table")
             previous = place
         for op in finishing:
