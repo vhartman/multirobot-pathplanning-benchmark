@@ -45,6 +45,19 @@ class CoMotionScene:
         self._mode = None
         self._mode_cache = OrderedDict()
         self._info_cache = OrderedDict()
+        self._chain_cache = {}
+        # Pre-index elementary joints per frame for fast kinematic-chain extraction.
+        self._frame_joints = {}
+        for qi, jdesc in enumerate(definition['joints']):
+            fidx, jkind = int(jdesc[0]), int(jdesc[1])
+            ax_vec = np.asarray(jdesc[2:5], dtype=np.float64)
+            # Only cardinal axes (X/Y/Z) map directly to elementary KinematicChain steps.
+            ax_idx = None
+            for a in range(3):
+                if abs(ax_vec[a] - 1.0) < 1e-12 and abs(np.sum(np.abs(ax_vec)) - 1.0) < 1e-12:
+                    ax_idx = a
+                    break
+            self._frame_joints.setdefault(fidx, []).append((qi, jkind, ax_idx))
         self.native = _ActiveQueries(self)
         self.last_q = np.asarray(definition['start_q'], dtype=float)
         self.stats = dict(queries=0, mode_updates=0)
@@ -123,6 +136,78 @@ class CoMotionScene:
             if len(self._info_cache) > 128:
                 self._info_cache.popitem(last=False)
         return self._info_cache[key][1]
+
+    def get_kinematic_chain(self, mode, frame_name):
+        """Extract a collapsed KinematicChain directly from CoMotion's scenegraph."""
+        from ..core.kinematics import KinematicChain, quat_wxyz_to_R
+
+        fidx = self.frame_index.get(frame_name)
+        if fidx is None:
+            return None
+        if mode is not None:
+            self.set_mode(mode)
+        key = (id(self._handle), fidx)
+        if key in self._chain_cache:
+            return self._chain_cache[key]
+
+        # Start from static base parents/poses, overlaid with live mode attachments.
+        overrides = {
+            int(f): (int(p), pose)
+            for f, p, pose in self.kernel.info(self._handle)
+        }
+        parents = self.definition['parents']
+        base_poses = self.definition['poses']
+
+        anc = []
+        cur = fidx
+        seen = set()
+        while cur >= 0:
+            if cur in seen:
+                self._chain_cache[key] = None
+                return None
+            seen.add(cur)
+            anc.append(cur)
+            cur = overrides[cur][0] if cur in overrides else int(parents[cur])
+        anc.reverse()
+
+        pre_t_list, pre_R_list = [], []
+        q_idx_list, jkind_list, jaxis_list = [], [], []
+        t_acc = np.zeros(3, dtype=np.float64)
+        R_acc = np.eye(3, dtype=np.float64)
+
+        for node in anc:
+            pose = overrides[node][1] if node in overrides else base_poses[node]
+            tp = np.asarray(pose[:3], dtype=np.float64)
+            Rp = quat_wxyz_to_R(pose[3:7])
+            t_acc = t_acc + R_acc @ tp
+            R_acc = R_acc @ Rp
+
+            jlist = self._frame_joints.get(node)
+            if jlist:
+                for qi, jkind, ax_idx in jlist:
+                    if ax_idx is None:
+                        self._chain_cache[key] = None
+                        return None
+                    pre_t_list.append(t_acc.copy())
+                    pre_R_list.append(R_acc.copy())
+                    q_idx_list.append(qi)
+                    jkind_list.append(jkind)
+                    jaxis_list.append(ax_idx)
+                    t_acc = np.zeros(3, dtype=np.float64)
+                    R_acc = np.eye(3, dtype=np.float64)
+
+        K = len(q_idx_list)
+        chain = KinematicChain(
+            pre_t=np.array(pre_t_list, dtype=np.float64).reshape(K, 3),
+            pre_R=np.array(pre_R_list, dtype=np.float64).reshape(K, 3, 3),
+            q_idx=np.array(q_idx_list, dtype=np.int64),
+            jkind=np.array(jkind_list, dtype=np.int64),
+            jaxis=np.array(jaxis_list, dtype=np.int64),
+            post_t=t_acc.copy(),
+            post_R=R_acc.copy(),
+        )
+        self._chain_cache[key] = chain
+        return chain
 
     def valid(self, q=None, mode=None, tolerance=None, *, set_mode=True, robots=None):
         if set_mode:

@@ -117,6 +117,9 @@ class ConvertedPrimitiveEnvironment(BaseProblem):
         BaseModeLogic.__init__(env)
         return env
 
+    def get_kinematic_chain(self, mode, frame_name):
+        return self.scene.get_kinematic_chain(mode, frame_name)
+
     def get_scenegraph_info_for_mode(self, mode, is_start_mode=False):
         if not self.manipulating_env:
             return {}

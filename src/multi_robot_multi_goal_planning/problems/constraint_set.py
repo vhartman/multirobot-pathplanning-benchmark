@@ -3,6 +3,10 @@
 from collections import OrderedDict
 import numpy as np
 
+from .affine_system import AffineSystem
+
+_UNSET = object()
+
 
 class _ModeBoundConstraint:
     """Evaluate a constraint in a fixed scene mode during dual-mode transition projection."""
@@ -64,44 +68,65 @@ class ConstraintSet:
         self.ineq_aff = tuple(groups["affine_inequality"])
         self.eq_nl = tuple(groups["nonlinear_equality"])
         self.ineq_nl = tuple(groups["nonlinear_inequality"])
+        self._nl_all = self.eq_nl + self.ineq_nl
         self._nl_prep = tuple(
             (c, getattr(c, "prepare_edge_certifier", None))
-            for c in (self.eq_nl + self.ineq_nl)
+            for c in self._nl_all
         )
         # Affine constraints with tolerance >= 1e-8 are already certified by self.affine.satisfied(x).
-        self._check_constraints = tuple(
+        self._check_tight_aff = tuple(
             c for c in self.constraints
-            if c.type.startswith("nonlinear")
-            or getattr(c, "eps", getattr(c, "epsilon", 1e-8)) < 1e-8
+            if not c.type.startswith("nonlinear")
+            and getattr(c, "eps", getattr(c, "epsilon", 1e-8)) < 1e-8
         )
+        self._check_constraints = self._check_tight_aff + self._nl_all
         self.kinds = frozenset(kind for kind, values in groups.items() if values)
         self._affine = None
         self._fixed_affine = OrderedDict()
+        self._compiled_nl = _UNSET
+        self._compiled_backend = _UNSET
+
+    def _get_compiled_nl(self):
+        backend = getattr(self.env, "_constraint_backend", "numba")
+        if self._compiled_nl is _UNSET or self._compiled_backend != backend:
+            self._compiled_backend = backend
+            if not self._nl_all or self.mode is None:
+                self._compiled_nl = None
+            else:
+                from .fast_constraints import compile_nonlinear_constraints
+                self._compiled_nl = compile_nonlinear_constraints(
+                    self.env, self.mode, self._nl_all, backend=backend
+                )
+        return self._compiled_nl
 
     @property
     def has_nonlinear(self):
         return bool(self.eq_nl or self.ineq_nl)
 
     def _affine_system(self, fixed=None):
-        from .affine_system import AffineSystem
-        key = tuple(fixed or ())
-        values = tuple((fixed or {}).values())
+        if not fixed:
+            key = ()
+            values = ()
+        else:
+            key = tuple(fixed)
+            values = tuple(fixed.values())
         if key in self._fixed_affine:
             self._fixed_affine.move_to_end(key)
             previous, system = self._fixed_affine[key]
             if values != previous:
-                base_len = len(system.b) - len(fixed)
-                rhs = np.r_[system.b[:base_len], values]
+                base_len = len(system.b) - len(values)
+                rhs = system.b.copy()
+                rhs[base_len:] = values
                 system = system.with_equality_rhs(rhs)
                 self._fixed_affine[key] = (values, system)
             return system
         dimension = len(self.env.get_start_pos().state())
         equalities = [(c.mat, c.constraint_pose) for c in self.eq_aff]
         if fixed:
-            indices = np.asarray(list(fixed), dtype=int)
+            indices = np.asarray(key, dtype=int)
             if np.any(indices < 0) or np.any(indices >= dimension):
                 raise ValueError("Pinned coordinate outside configuration")
-            equalities.append((np.eye(dimension)[indices], list(fixed.values())))
+            equalities.append((np.eye(dimension)[indices], values))
         system = AffineSystem(
             dimension,
             equalities,
@@ -121,11 +146,35 @@ class ConstraintSet:
 
     def satisfied(self, q, fixed=None):
         x = q.state()
-        if fixed and any(i < 0 or i >= len(x) for i in fixed):
-            raise ValueError("Pinned coordinate outside configuration")
-        return (self.affine.satisfied(x)
-                and all(abs(x[i] - value) <= 1e-8 for i, value in (fixed or {}).items())
-                and all(c.is_fulfilled(q, self.mode, self.env) for c in self._check_constraints))
+        if fixed:
+            n = len(x)
+            for i, value in fixed.items():
+                if i < 0 or i >= n:
+                    raise ValueError("Pinned coordinate outside configuration")
+                if abs(x[i] - value) > 1e-8:
+                    return False
+        aff = self._affine
+        if aff is None:
+            aff = self.affine
+        if not self._check_tight_aff and self._nl_all:
+            comp = self._get_compiled_nl()
+            if comp is not None:
+                return comp.satisfied_with_affine_vec(x, aff)
+        if not aff.satisfied(x):
+            return False
+        if self._check_tight_aff:
+            for c in self._check_tight_aff:
+                if not c.is_fulfilled(q, self.mode, self.env):
+                    return False
+        if not self._nl_all:
+            return True
+        comp = self._get_compiled_nl()
+        if comp is not None:
+            return comp.satisfied_vec(x)
+        for c in self._nl_all:
+            if not c.is_fulfilled(q, self.mode, self.env):
+                return False
+        return True
 
     def edge_satisfied(self, q1, q2, resolution=None, should_stop=None, *, endpoints_checked=False):
         """Check the straight segment; nonlinear feasibility is discretized.
@@ -144,7 +193,11 @@ class ConstraintSet:
         if not np.isfinite(resolution) or resolution <= 0:
             raise ValueError("Constraint edge resolution must be positive and finite")
         origin = q1.state()
-        delta = q2.state() - origin
+        target = q2.state()
+        comp = self._get_compiled_nl()
+        if comp is not None:
+            return comp.edge_satisfied_res_vec(origin, target, resolution)
+        delta = target - origin
         steps = max(2, int(np.ceil(np.max(np.abs(delta)) / resolution)))
         # Prepare optional per-edge certifiers once before subdividing.
         active_plain = []
@@ -216,6 +269,18 @@ class ConstraintSet:
             return q.from_flat(q.state().copy())
         system = self._affine_system(fixed) if fixed else self.affine
         if self.has_nonlinear:
+            if nonlinear_method == "backtracking":
+                comp = self._get_compiled_nl()
+                if comp is not None:
+                    status, x_out = comp.project_backtracking_vec(q.state(), system)
+                    if status == 1:
+                        candidate = q.from_flat(x_out)
+                        if not self._check_tight_aff or self.satisfied(candidate, fixed):
+                            return candidate
+                        return None
+                    if status == 0:
+                        return None
+                    # status == -1: fall through to Python solver (SLSQP affine repair)
             from .nonlinear_projection import project_backtracking, project_slsqp_bands
             solver = (project_backtracking if nonlinear_method == "backtracking"
                       else project_slsqp_bands)

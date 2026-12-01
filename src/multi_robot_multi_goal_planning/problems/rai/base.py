@@ -480,18 +480,150 @@ class rai_env(BaseProblem):
 
 
 
+    def get_kinematic_chain(self, mode: Optional[Mode], frame_name: str):
+        """Extract and cache a collapsed KinematicChain from root to frame_name."""
+        checker = getattr(self, "_collision_checker", None)
+        if checker is not None and hasattr(checker, "get_kinematic_chain"):
+            return checker.get_kinematic_chain(mode, frame_name)
+        return self._extract_rai_kinematic_chain(mode, frame_name)
+
+    def _extract_rai_kinematic_chain(self, mode: Optional[Mode], frame_name: str):
+        from ..core.kinematics import KinematicChain, quat_wxyz_to_R
+        from ..fast_constraints import _eval_chain_pose
+
+        _ELEM_JOINTS = {
+            "hingeX": ((0, 0),),
+            "hingeY": ((0, 1),),
+            "hingeZ": ((0, 2),),
+            "transX": ((1, 0),),
+            "transY": ((1, 1),),
+            "transZ": ((1, 2),),
+            "transXY": ((1, 0), (1, 1)),
+            "trans3": ((1, 0), (1, 1), (1, 2)),
+            "transXYPhi": ((1, 0), (1, 1), (0, 2)),
+            "phiTransXY": ((0, 2), (1, 0), (1, 1)),
+        }
+
+        C = getattr(self, "C", None)
+        if C is None or not hasattr(C, "getFrame") or not hasattr(C, "getJointNames"):
+            return None
+        if mode is not None and mode is not self.prev_mode:
+            self.set_to_mode(mode)
+        C = self.C
+        cache = getattr(self, "_compiled_chain_cache", None)
+        if cache is None:
+            cache = {}
+            self._compiled_chain_cache = cache
+        key = (id(C), frame_name)
+        if key in cache:
+            return cache[key]
+
+        frame = C.getFrame(frame_name)
+        if frame is None:
+            cache[key] = None
+            return None
+
+        jnames = list(C.getJointNames())
+        jidx = {jn: i for i, jn in enumerate(jnames)}
+        active_frame_names = {jn.split(":")[0] for jn in jnames}
+
+        anc = []
+        cur = frame
+        while cur is not None:
+            anc.append(cur)
+            cur = cur.getParent()
+        anc.reverse()
+
+        for node in anc:
+            info = node.info()
+            jt = info.get("joint")
+            if jt in (None, "rigid"):
+                continue
+            if node.name in active_frame_names:
+                if (
+                    jt not in _ELEM_JOINTS
+                    or info.get("mimic")
+                    or info.get("joint_scale", info.get("scale", 1.0)) != 1.0
+                ):
+                    cache[key] = None
+                    return None
+            elif info.get("mimic"):
+                cache[key] = None
+                return None
+
+        q_save = np.asarray(C.getJointState(), dtype=np.float64).copy()
+        C.setJointState(np.zeros_like(q_save))
+        self._last_fk_C = None
+
+        pre_t_list, pre_R_list = [], []
+        q_idx_list, jkind_list, jaxis_list = [], [], []
+        t_acc = np.zeros(3, dtype=np.float64)
+        R_acc = np.eye(3, dtype=np.float64)
+        for node in anc:
+            if node.getParent() is None:
+                tp = np.asarray(node.getPosition(), dtype=np.float64)
+                Rp = quat_wxyz_to_R(node.getQuaternion())
+            else:
+                tp = np.asarray(node.getRelativePosition(), dtype=np.float64)
+                Rp = quat_wxyz_to_R(node.getRelativeQuaternion())
+            t_acc = t_acc + R_acc @ tp
+            R_acc = R_acc @ Rp
+
+            if node.name in active_frame_names:
+                jt = node.info().get("joint")
+                if jt and jt != "rigid":
+                    axes = _ELEM_JOINTS[jt]
+                    for k, (kind, ax) in enumerate(axes):
+                        nm = node.name if len(axes) == 1 else f"{node.name}:{k}"
+                        if nm not in jidx:
+                            C.setJointState(q_save)
+                            cache[key] = None
+                            return None
+                        pre_t_list.append(t_acc.copy())
+                        pre_R_list.append(R_acc.copy())
+                        q_idx_list.append(jidx[nm])
+                        jkind_list.append(kind)
+                        jaxis_list.append(ax)
+                        t_acc = np.zeros(3, dtype=np.float64)
+                        R_acc = np.eye(3, dtype=np.float64)
+
+        post_t = t_acc.copy()
+        post_R = R_acc.copy()
+
+        C.setJointState(q_save)
+        p_rai = np.asarray(frame.getPosition(), dtype=np.float64)
+        R_rai = np.asarray(frame.getRotationMatrix(), dtype=np.float64)
+
+        K = len(q_idx_list)
+        pre_t = np.array(pre_t_list, dtype=np.float64).reshape(K, 3)
+        pre_R = np.array(pre_R_list, dtype=np.float64).reshape(K, 3, 3)
+        q_idx = np.array(q_idx_list, dtype=np.int64)
+        jkind = np.array(jkind_list, dtype=np.int64)
+        jaxis = np.array(jaxis_list, dtype=np.int64)
+
+        p_chk = np.empty(3, dtype=np.float64)
+        R_chk = np.empty((3, 3), dtype=np.float64)
+        _eval_chain_pose(q_save, pre_t, pre_R, q_idx, jkind, jaxis, 0, K, post_t, post_R, p_chk, R_chk)
+        if np.max(np.abs(p_rai - p_chk)) > 1e-9 or np.max(np.abs(R_rai - R_chk)) > 1e-9:
+            cache[key] = None
+            return None
+
+        chain = KinematicChain(pre_t, pre_R, q_idx, jkind, jaxis, post_t, post_R)
+        cache[key] = chain
+        return chain
+
     def set_joint_state_cached(
         self, q_vec: NDArray, mode: Optional[Mode] = None
     ) -> None:
         """Set mode and joint state on self.C, skipping redundant FK if unchanged."""
-        if mode is not None:
+        if mode is not None and mode is not self.prev_mode:
             self.set_to_mode(mode)
-        last_q = getattr(self, "_last_fk_q", None)
+        last_q = self._last_fk_q
         if (
-            getattr(self, "_last_fk_C", None) is self.C
+            self._last_fk_C is self.C
             and last_q is not None
             and last_q.shape == q_vec.shape
-            and np.array_equal(q_vec, last_q)
+            and (q_vec is last_q or q_vec.tobytes() == last_q.tobytes())
         ):
             return
         self.C.setJointState(q_vec)
@@ -782,17 +914,42 @@ class rai_env(BaseProblem):
         if not self.manipulating_env:
             return {}
 
-        self.set_to_mode(mode, place_in_cache=False, use_cached=False)
+        if mode.prev_mode is not None:
+            active_task = self.get_active_task(mode.prev_mode, mode.task_ids)
+            prev_idx = mode.prev_mode.task_ids[self.robots.index(active_task.robots[0])]
+            prev_task = self.tasks[prev_idx]
+            if prev_task.type is None or (prev_task.type == "goto" and prev_task.side_effect is None):
+                mode._cached_hash = None
+                return dict(mode.prev_mode.sg)
 
-        # TODO: should we simply list the movable objects manually?
-        # collect all movable objects and collect parents and relative transformations
-        movable_objects = []
+            checker = getattr(self, "_collision_checker", None)
+            if checker is not None and hasattr(checker, "kernel") and hasattr(checker, "frame_names"):
+                from ..core.kinematics import quat_wxyz_to_R
+
+                checker.set_mode(mode)
+                sg = dict(mode.prev_mode.sg)
+                for fidx, pidx, pose in checker.kernel.info(checker._handle):
+                    fname = checker.frame_names[fidx]
+                    if "obj" not in fname:
+                        continue
+                    if pidx < 0:
+                        sg.pop(fname, None)
+                        continue
+                    mat = np.eye(4, dtype=np.float64)
+                    mat[:3, :3] = quat_wxyz_to_R(pose[3:7])
+                    mat[:3, 3] = pose[:3]
+                    relative_pose = np.round(mat, 3)
+                    relative_pose = np.where(abs(relative_pose) < 1e-6, 0.0, relative_pose)
+                    relative_pose.flags.writeable = False
+                    sg[fname] = (checker.frame_names[pidx], relative_pose.tobytes())
+                mode._cached_hash = None
+                return sg
+
+        self.set_to_mode(mode, place_in_cache=False, use_cached=False)
 
         sg = {}
         for frame in self.C.getFrames():
             if "obj" in frame.name:
-                movable_objects.append(frame.name)
-
                 relative_pose = np.round(frame.getRelativeTransform(), 3)
                 relative_pose = np.where(abs(relative_pose) < 1e-6, 0.0, relative_pose)
                 relative_pose.flags.writeable = False
@@ -922,13 +1079,10 @@ class rai_env(BaseProblem):
                 tmp.view(True)
 
         if place_in_cache:
-            self.C_cache[m] = ry.Config()
-            self.C_cache[m].addConfigurationCopy(tmp)
+            self.C_cache[m] = tmp
 
-            # self.C = None
             viewer = self.C.get_viewer()
             self.C_cache[m].set_viewer(viewer)
-            # self.C_cache[m].computeCollisions()
             try:
                 self.C_cache[m].view_recopyMeshes()
             except:

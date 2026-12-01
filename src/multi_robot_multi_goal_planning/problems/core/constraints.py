@@ -7,6 +7,16 @@ from typing import List, Dict, Optional, Any, Tuple
 from numpy.typing import NDArray
 
 from .configuration import Configuration
+from .kinematics import (
+    CK_CONE,
+    CK_FRAME_ORI,
+    CK_REL_ORI,
+    CK_REL_POS_EQ,
+    CK_REL_POS_INEQ,
+    CK_TASK_POS_EQ,
+    CK_TASK_POS_INEQ,
+    ConstraintSpec,
+)
 
 # from .rai_base_env import rai_env
 import robotic
@@ -93,6 +103,10 @@ class Constraint(ABC):
         """
         pass
 
+    def compile_spec(self) -> Optional[ConstraintSpec]:
+        """Optional backend-agnostic IR descriptor for compiled constraint evaluators."""
+        return None
+
     def prepare_edge_certifier(self, delta: NDArray, mode, env, steps: int):
         """Optional per-edge certification hook for ConstraintSet.edge_satisfied.
 
@@ -145,6 +159,18 @@ class AffineTaskSpaceEqualityConstraint(Constraint):
         frame_pose = env.C.getFrame(self.frame_name).getPose()
         return bool(np.all(np.abs(self.mat @ frame_pose - self._target_flat) <= self._tol))
 
+    def compile_spec(self) -> Optional[ConstraintSpec]:
+        if np.any(self.mat[:, 3:]) or self.mat.shape[0] > 3:
+            return None
+        return ConstraintSpec(
+            kind=CK_TASK_POS_EQ,
+            frames=(self.frame_name,),
+            rows=int(self.mat.shape[0]),
+            mat=self.mat[:, :3],
+            vec=self._target_flat,
+            tol=self._tol,
+        )
+
     def prepare_edge_certifier(self, delta, mode, env, steps):
         info = _frame_chain_joints(env, mode, self.frame_name)
         if info is not None and not np.any(delta[info[0]]):
@@ -194,6 +220,17 @@ class AffineTaskSpaceInequalityConstraint(Constraint):
             return bool(np.all(self.mat[:, :3] @ pos < self._target_flat))
         frame_pose = env.C.getFrame(self.frame_name).getPose()
         return bool(np.all(self.mat @ frame_pose < self._target_flat))
+
+    def compile_spec(self) -> Optional[ConstraintSpec]:
+        if not self._pos_only or self.mat.shape[0] > 3:
+            return None
+        return ConstraintSpec(
+            kind=CK_TASK_POS_INEQ,
+            frames=(self.frame_name,),
+            rows=int(self.mat.shape[0]),
+            mat=self.mat[:, :3],
+            vec=self._target_flat,
+        )
 
     def prepare_edge_certifier(self, delta, mode, env, steps):
         info = _frame_chain_joints(env, mode, self.frame_name)
@@ -266,6 +303,18 @@ class RelativeAffineTaskSpaceEqualityConstraint(Constraint):
         residual = self.F(q.state(), mode, env)
         return self.residual_is_fulfilled(residual)
 
+    def compile_spec(self) -> Optional[ConstraintSpec]:
+        if not self._pos_only or self.mat.shape[0] > 3:
+            return None
+        return ConstraintSpec(
+            kind=CK_REL_POS_EQ,
+            frames=(self.frames[0], self.frames[1]),
+            rows=int(self.mat.shape[0]),
+            mat=self.mat[:, :3],
+            vec=self._target_pos,
+            tol=np.array([float(self.eps)], dtype=np.float64),
+        )
+
     def prepare_edge_certifier(self, delta, mode, env, steps):
         i0 = _frame_chain_joints(env, mode, self.frames[0])
         i1 = _frame_chain_joints(env, mode, self.frames[1])
@@ -319,6 +368,17 @@ class RelativeAffineTaskSpaceInequalityConstraint(Constraint):
 
     def is_fulfilled(self, q, mode, env):
         return self.residual_is_fulfilled(self.G(q.state(), mode, env))
+
+    def compile_spec(self) -> Optional[ConstraintSpec]:
+        if not self._pos_only or self.mat.shape[0] > 3:
+            return None
+        return ConstraintSpec(
+            kind=CK_REL_POS_INEQ,
+            frames=(self.frames[0], self.frames[1]),
+            rows=int(self.mat.shape[0]),
+            mat=self.mat[:, :3],
+            vec=self._rhs_flat,
+        )
 
     def prepare_edge_certifier(self, delta, mode, env, steps):
         i0 = _frame_chain_joints(env, mode, self.frames[0])
@@ -424,6 +484,16 @@ class AffineRelativeFrameOrientationConstraint(Constraint):
         return self.residual_is_fulfilled(residual)
 
 
+    def compile_spec(self) -> Optional[ConstraintSpec]:
+        return ConstraintSpec(
+            kind=CK_REL_ORI,
+            frames=(self.frame_names[0], self.frame_names[1]),
+            rows=3,
+            axis=self._axis_col,
+            vec=self.desired_orientation_vector,
+            tol=np.array([float(self.epsilon)], dtype=np.float64),
+        )
+
     def prepare_edge_certifier(self, delta, mode, env, steps):
         i0 = _frame_chain_joints(env, mode, self.frame_names[0])
         i1 = _frame_chain_joints(env, mode, self.frame_names[1])
@@ -505,6 +575,16 @@ class AffineFrameOrientationConstraint(Constraint):
         rotation = env.C.getFrame(self.frame_name).getRotationMatrix()
         axis_to_check = rotation[:, self._axis_col]
         return bool(np.all(np.abs(axis_to_check - self.desired_orientation_vector) <= self._tol))
+
+    def compile_spec(self) -> Optional[ConstraintSpec]:
+        return ConstraintSpec(
+            kind=CK_FRAME_ORI,
+            frames=(self.frame_name,),
+            rows=3,
+            axis=self._axis_col,
+            vec=self.desired_orientation_vector,
+            tol=self._tol,
+        )
 
     def prepare_edge_certifier(self, delta, mode, env, steps):
         info = _frame_chain_joints(env, mode, self.frame_name)
@@ -743,6 +823,18 @@ class FrameAxisConeConstraint(Constraint):
         rotation = env.C.getFrame(self.frame_name).getRotationMatrix()
         axis = rotation[:, self._axis_col]
         return np.array([self._cos_max_angle - self.direction @ axis])
+
+    def compile_spec(self) -> Optional[ConstraintSpec]:
+        return ConstraintSpec(
+            kind=CK_CONE,
+            frames=(self.frame_name,),
+            rows=1,
+            axis=self._axis_col,
+            vec=self.direction,
+            tol=np.array([float(self.eps)], dtype=np.float64),
+            scalar=float(self._cos_max_angle),
+            max_angle=float(self.max_angle),
+        )
 
     def prepare_edge_certifier(self, delta, mode, env, steps):
         info = _frame_chain_joints(env, mode, self.frame_name)

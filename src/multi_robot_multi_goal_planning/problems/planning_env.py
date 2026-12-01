@@ -1780,6 +1780,26 @@ class BaseProblem(ABC):
         return next(self._uniform_sampler)
 
     # Collision checking and environment related methods
+    _constraint_backend: Any = "numba"
+
+    def get_kinematic_chain(self, mode: Optional[Mode], frame_name: str):
+        """Return a collapsed KinematicChain from root to frame_name in mode, or None.
+
+        Backends (e.g. RAI, CoMotion) override this to enable compiled nonlinear
+        constraint evaluation and projection without environment-specific code.
+        """
+        return None
+
+    def set_constraint_backend(self, backend: Any = "numba"):
+        """Select the compiled constraint evaluator backend.
+
+        Supported names: ``'numba'`` (default), ``'reference'`` / ``'rai'`` / ``None``
+        (disable compiled acceleration), any backend registered via
+        ``register_constraint_backend``, or a custom compiler callable.
+        """
+        self._constraint_backend = backend
+        return backend
+
     @abstractmethod
     def get_scenegraph_info_for_mode(
         self, mode: Mode, is_start_mode: bool = False
