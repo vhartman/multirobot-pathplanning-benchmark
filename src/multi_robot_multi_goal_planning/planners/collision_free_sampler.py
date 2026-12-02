@@ -107,12 +107,89 @@ class BaseCollisionFreeSampler:
 
 
 class JointRejectionSampler(BaseCollisionFreeSampler):
+    def __init__(self, env: BaseProblem, config: CollisionFreeSamplerConfig):
+        super().__init__(env, config)
+        self._batch_buf: Dict[Mode, List[tuple[NDArray, int]]] = {}
+        self._batch_sizes: Dict[Mode, int] = {}
+
+    def _draw_batch_rows(self, count: int, pinned: PinnedRobots) -> NDArray:
+        limits = np.asarray(self.env.limits, dtype=np.float64)
+        lo = limits[0]
+        span = limits[1] - lo
+        qs = lo + np.random.random((count, len(lo))) * span
+        if pinned:
+            for robot, values in pinned.items():
+                qs[:, self.env.robot_idx[robot]] = values
+        return qs
+
     def _sample_result(self, mode: Mode, pinned: PinnedRobots) -> SamplingResult:
+        if not pinned and getattr(self.env, "has_fast_batch_collision", False):
+            buf = self._batch_buf.get(mode)
+            if buf:
+                row, checks = buf.pop()
+                return SamplingResult(
+                    self.env.get_start_pos().from_flat(row),
+                    collision_checks=checks,
+                    sampler_name="joint",
+                )
+            batch_n = self._batch_sizes.get(mode, 32)
+            qs = self._draw_batch_rows(batch_n, pinned)
+            valid = self.env.batch_is_collision_free(qs, mode)
+            idx = np.flatnonzero(valid)
+            n_free = len(idx)
+            if n_free > 0:
+                if n_free < 4 and batch_n < 256:
+                    self._batch_sizes[mode] = min(256, batch_n * 2)
+                elif n_free >= 16 and batch_n > 32:
+                    self._batch_sizes[mode] = max(32, batch_n // 2)
+                else:
+                    self._batch_sizes[mode] = batch_n
+                base, rem = divmod(batch_n, n_free)
+                entries = [
+                    (qs[i], base + (1 if k < rem else 0))
+                    for k, i in enumerate(idx)
+                ]
+                row, checks = entries.pop()
+                if entries:
+                    self._batch_buf[mode] = entries
+                return SamplingResult(
+                    self.env.get_start_pos().from_flat(row),
+                    collision_checks=checks,
+                    sampler_name="joint",
+                )
+            self._batch_sizes[mode] = min(256, batch_n * 2)
+            return SamplingResult(None, collision_checks=batch_n, sampler_name="joint")
+
         q = self.env.sample_config_uniform_in_limits()
         self._apply_pinned(q, pinned)
         if self.env.is_collision_free(q, mode):
             return SamplingResult(q, collision_checks=1, sampler_name="joint")
         return SamplingResult(None, collision_checks=1, sampler_name="joint")
+
+    def sample_batch(
+        self,
+        mode: Mode,
+        batch_size: int,
+        pinned: PinnedRobots | None = None,
+    ) -> List[Configuration]:
+        if not getattr(self.env, "has_fast_batch_collision", False):
+            return super().sample_batch(mode, batch_size, pinned)
+        pinned = pinned or {}
+        samples: List[Configuration] = []
+        start_pos = self.env.get_start_pos()
+        max_attempts = max(1, 100 * batch_size)
+        attempts = 0
+        chunk = max(32, min(256, batch_size * 2))
+        while len(samples) < batch_size and attempts < max_attempts:
+            n = min(chunk, max_attempts - attempts)
+            attempts += n
+            qs = self._draw_batch_rows(n, pinned)
+            valid = self.env.batch_is_collision_free(qs, mode)
+            for i in np.flatnonzero(valid):
+                samples.append(start_pos.from_flat(qs[i]))
+                if len(samples) == batch_size:
+                    break
+        return samples
 
 
 class PerRobotRejectionSampler(BaseCollisionFreeSampler):
@@ -242,7 +319,7 @@ class AutoCollisionFreeSampler(BaseCollisionFreeSampler):
 
         result = self.joint_sampler._sample_result(mode, pinned)
         stats = self._joint_sampling_stats.setdefault(mode, [0, 0])
-        stats[0] += 1
+        stats[0] += max(1, result.collision_checks)
         stats[1] += result.q is not None
         return result
 
@@ -393,6 +470,57 @@ class ConstraintSampler(AffineSampler):
         q = active.project(q, fixed, nonlinear_method=self.nonlinear_method)
         if q is not None and self.env.is_collision_free(q, mode):
             return q
+        return None
+
+    def sample_attempts(self, mode, pinned=None, *, constraints=None, attempts=1, should_stop=None):
+        """Try up to ``attempts`` proposals, using progressive SIMD + batch projection after a first miss."""
+        active = constraints if constraints is not None else self.provider.for_mode(mode)
+        if attempts <= 0:
+            return None
+        if should_stop is not None and should_stop():
+            return None
+        # Attempt 0: single scalar proposal (zero wasted work when acceptance is high).
+        q = self.sample(mode, pinned, constraints=active)
+        if q is not None or attempts == 1:
+            return q
+        remaining = attempts - 1
+        use_batch = (
+            active.has_nonlinear
+            and self.nonlinear_method == "backtracking"
+            and active.has_fast_batch_eval
+            and getattr(self.env, "has_fast_batch_collision", False)
+        )
+        if not use_batch:
+            for _ in range(remaining):
+                if should_stop is not None and should_stop():
+                    return None
+                q = self.sample(mode, pinned, constraints=active)
+                if q is not None:
+                    return q
+            return None
+
+        fixed = self.provider.fixed_robots(pinned)
+        start_pos = self.env.get_start_pos()
+        wave = 8
+        done = 0
+        while done < remaining:
+            if should_stop is not None and should_stop():
+                return None
+            count = min(wave, remaining - done)
+            done += count
+            xs = np.empty((count, len(start_pos.state())), dtype=np.float64)
+            for i in range(count):
+                xs[i] = self._proposal(mode, pinned, active, fixed).state()
+            ok_proj, proj_xs = active.batch_project_vec(xs, fixed, nonlinear_method=self.nonlinear_method)
+            p_idx = np.flatnonzero(ok_proj)
+            if len(p_idx):
+                cands = proj_xs[p_idx]
+                cf = self.env.batch_is_collision_free(cands, mode)
+                cf_idx = np.flatnonzero(cf)
+                if len(cf_idx):
+                    return start_pos.from_flat(cands[int(cf_idx[0])])
+            if wave < 16:
+                wave = 16
         return None
 
 

@@ -1572,6 +1572,8 @@ class BaseProblem(ABC):
 
     # Partial checks must ignore unselected robots and their attachments.
     supports_partial_collision_checks = False
+    # True when batch_is_collision_free uses native SIMD/vectorized batching.
+    has_fast_batch_collision = False
 
     spec: ProblemSpec
 

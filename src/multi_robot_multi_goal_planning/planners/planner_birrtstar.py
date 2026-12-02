@@ -330,7 +330,7 @@ class BidirectionalRRTstar(BaseRRTstar):
                 # Add n_new to tree
                 n_new = Node(state_new, self.operation)
 
-                cost = self.env.cost.batch_edge_cost([n_new.state], [n_nearest_b.state])
+                cost = float(self.env.cost.batch_edge_cost([n_new.state], [n_nearest_b.state])[0])
                 c_min = n_nearest_b.cost + cost
 
                 n_new.parent = n_nearest_b

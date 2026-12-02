@@ -639,6 +639,7 @@ class BaseRRTConfig:
     steer_rms_step: float = 0.5
     steer_step_size: float = 0.0  # zero uses the selected policy
 
+    nl_staged_edge_levels: int = 3  # nonlinear tree edges: the first k bisection levels of the constraint check, then collisions, then the full check (same verdicts); 0: constraints first
     nl_projection: str = "backtracking"  # backtracking or slsqp_bands
     nl_steer_step_size: float = 0.05  # min per-robot L2 step before projection; zero uses steering_policy
     nl_max_steer_step_size: float = 0.40  # adaptive nonlinear step ceiling (halves down to nl_steer_step_size); 0 disables
@@ -796,10 +797,22 @@ class BaseRRTstar(BasePlanner):
                                    and config.shortcut_allocation == "marginal"
                                    and not config.apply_long_horizon else None)
 
+    # The edge cache turns itself off if, after this many queries, fewer than this share were hits: building the
+    # key (both configurations' bytes) costs more than rare hits save (BiRRT* on constrained scenes: 1-2% hits).
+    _EDGE_CACHE_PROBE = 20000
+    _EDGE_CACHE_MIN_HIT_RATE = 0.05
+
     def _edge_collision_free(
         self, q1: "Configuration", q2: "Configuration", mode: "Mode"
     ) -> bool:
         capacity = self.config.edge_check_cache_size
+        if capacity and getattr(self, "_edge_cache_off", False):
+            capacity = 0
+        elif capacity and self.edge_cache_hits + self.edge_cache_misses >= self._EDGE_CACHE_PROBE:
+            if self.edge_cache_hits < self._EDGE_CACHE_MIN_HIT_RATE * (self.edge_cache_hits + self.edge_cache_misses):
+                self._edge_cache_off = True
+                self._edge_check_cache.clear()
+                capacity = 0
         key = None
         if capacity:
             a, b = q1.state(), q2.state()
@@ -816,6 +829,24 @@ class BaseRRTstar(BasePlanner):
             and self._last_certified_nl_edge[1] is q1
             and self._last_certified_nl_edge[2] is q2
         )
+        levels = self.config.nl_staged_edge_levels
+        if (levels > 0 and self.has_path_constraints and not edge_already_certified
+                and self.constraint_provider.for_mode(mode).has_nonlinear):
+            # the same conjunction (constraints at every point, then collisions), cheaper when the edge collides: a
+            # subset of the constraint points first, collisions second, the full constraint check last
+            active = self.constraint_provider.for_mode(mode)
+            ok = active.edge_levels_satisfied(q1, q2, levels)
+            result = ok and self.env.is_edge_collision_free(q1, q2, mode)
+            if result:
+                result = active.edge_satisfied(q1, q2, should_stop=self._planning_expired)
+                if not result and self._planning_expired():
+                    return False
+            if capacity:
+                self.edge_cache_misses += 1
+                self._edge_check_cache[key] = result
+                if len(self._edge_check_cache) > capacity:
+                    self._edge_check_cache.popitem(last=False)
+            return result
         if (self.has_path_constraints and not edge_already_certified
                 and not self.constraint_provider.for_mode(mode).edge_satisfied(
                     q1, q2, should_stop=self._planning_expired)):
@@ -842,6 +873,7 @@ class BaseRRTstar(BasePlanner):
         """
         self._edge_check_cache.clear()
         self.edge_cache_hits = self.edge_cache_misses = 0
+        self._edge_cache_off = False
 
     def _project_configuration(self, q, mode, pinned=None, constraints=None):
         if not self.has_path_constraints:
@@ -1329,6 +1361,12 @@ class BaseRRTstar(BasePlanner):
             if active.constraints:
                 attempts = (self.config.nonlinear_sample_attempts if active.has_nonlinear
                             else self.config.affine_sample_attempts)
+                sample_attempts = getattr(self.collision_free_sampler, "sample_attempts", None)
+                if sample_attempts is not None:
+                    return sample_attempts(
+                        mode, pinned, constraints=active, attempts=attempts,
+                        should_stop=self._planning_expired,
+                    )
                 for _ in range(attempts):
                     if self._planning_expired():
                         return None
@@ -1689,6 +1727,79 @@ class BaseRRTstar(BasePlanner):
             #         return q
 
     def _sample_uniform(self, mode: Mode):
+        if getattr(self.env, "has_fast_batch_collision", False):
+            buf_map = getattr(self, "_uniform_valid_buf", None)
+            if buf_map is None:
+                buf_map = self._uniform_valid_buf = {}
+                limits = np.asarray(self.env.limits, dtype=np.float64)
+                self._uniform_lo = limits[0]
+                self._uniform_span = limits[1] - limits[0]
+                self._uniform_dim = len(self._uniform_lo)
+                self._uniform_batch_size = {}
+                self._uniform_scalar_hits = {}
+            buf = buf_map.get(mode)
+            if buf:
+                return self.env.start_pos.from_flat(buf.pop())
+            lo = self._uniform_lo
+            span = self._uniform_span
+            dim = self._uniform_dim
+            batch_n = self._uniform_batch_size.get(mode, 1)
+            while True:
+                if self._planning_expired():
+                    return None
+                if batch_n == 1:
+                    q_arr = lo + np.random.random(dim) * span
+                    q = self.env.start_pos.from_flat(q_arr)
+                    self._c_free_n_total += 1
+                    if self.env.is_collision_free(q, mode):
+                        self._c_free_n_free += 1
+                        if (
+                            self._c_free_n_total >= self._C_FREE_MIN_SAMPLES
+                            and self._c_free_n_total % self._C_FREE_UPDATE_EVERY == 0
+                        ):
+                            self._update_c_free_from_samples()
+                        hits = self._uniform_scalar_hits.get(mode, 0) + 1
+                        if hits >= 2:
+                            self._uniform_batch_size[mode] = 8
+                        else:
+                            self._uniform_scalar_hits[mode] = hits
+                        return q
+                    if (
+                        self._c_free_n_total >= self._C_FREE_MIN_SAMPLES
+                        and self._c_free_n_total % self._C_FREE_UPDATE_EVERY == 0
+                    ):
+                        self._update_c_free_from_samples()
+                    batch_n = 8
+                    self._uniform_batch_size[mode] = batch_n
+                    continue
+                qs = lo + np.random.random((batch_n, dim)) * span
+                valid = self.env.batch_is_collision_free(qs, mode)
+                prev_bucket = self._c_free_n_total // self._C_FREE_UPDATE_EVERY
+                self._c_free_n_total += batch_n
+                idx = np.flatnonzero(valid)
+                n_free = len(idx)
+                self._c_free_n_free += n_free
+                if (
+                    self._c_free_n_total >= self._C_FREE_MIN_SAMPLES
+                    and (self._c_free_n_total // self._C_FREE_UPDATE_EVERY) > prev_bucket
+                ):
+                    self._update_c_free_from_samples()
+                if n_free > 0:
+                    # Adapt batch size to the mode's acceptance rate (keep SIMD lanes full).
+                    if n_free < 4 and batch_n < 256:
+                        self._uniform_batch_size[mode] = min(256, batch_n * 2)
+                    elif n_free >= 16 and batch_n > 8:
+                        self._uniform_batch_size[mode] = max(8, batch_n // 2)
+                    else:
+                        self._uniform_batch_size[mode] = batch_n
+                    rows = [qs[i] for i in idx]
+                    chosen = rows.pop()
+                    if rows:
+                        buf_map[mode] = rows
+                    return self.env.start_pos.from_flat(chosen)
+                batch_n = min(256, batch_n * 2)
+                self._uniform_batch_size[mode] = batch_n
+
         while True:
             q = self.env.sample_config_uniform_in_limits()
             self._c_free_n_total += 1
@@ -1719,10 +1830,51 @@ class BaseRRTstar(BasePlanner):
         if not next_ids and not self.env.is_terminal_mode(mode):
             return
 
+        path = self.operation.path_shortcutting_interpolated
+        if (
+            getattr(self.env, "has_fast_batch_collision", False)
+            and not self.has_path_constraints
+        ):
+            if getattr(self, "_inf_buf_path", None) is not path:
+                self._inf_buf_path = path
+                self._inf_buf = {}
+                self._inf_path_hits = {}
+            buf = self._inf_buf.get(mode)
+            if buf:
+                return buf.pop()
+            seen = self._inf_path_hits.get(mode, 0) + 1
+            self._inf_path_hits[mode] = seen
+            if seen > 2:
+                # Incumbent path has stabilized: refill with a small multi-sample
+                # batch so SIMD batch_valid amortizes informed collision checks.
+                orig_pbs = self.informed.proposal_batch_size
+                prop_batch = max(16, int(self.config.informed_proposal_batch_size))
+                self.informed.proposal_batch_size = prop_batch
+                try:
+                    states = self.informed.generate_samples(
+                        self.modes,
+                        4,
+                        path,
+                        max_attempts_per_sample=prop_batch,
+                        requested_mode=mode,
+                        max_samples=8,
+                        project_candidate=None,
+                        should_stop=self._planning_expired,
+                    )
+                finally:
+                    self.informed.proposal_batch_size = orig_pbs
+                if not states:
+                    return None
+                qs = [s.q for s in states]
+                chosen = qs.pop()
+                if qs:
+                    self._inf_buf[mode] = qs
+                return chosen
+
         states = self.informed.generate_samples(
             self.modes,
             1,
-            self.operation.path_shortcutting_interpolated,
+            path,
             max_attempts_per_sample=self.config.informed_proposal_batch_size,
             requested_mode=mode,
             max_samples=1,

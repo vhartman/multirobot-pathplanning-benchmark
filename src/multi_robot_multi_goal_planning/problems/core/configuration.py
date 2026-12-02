@@ -172,6 +172,37 @@ def compute_max_sum_reduction(dists: NDArray, w: float) -> NDArray:
 
 
 @jit(
+    float64(float64[:], float64[:]),
+    nopython=True,
+    fastmath=False,
+    boundscheck=False,
+)
+def compute_linf_dist_1d(a: NDArray, b: NDArray) -> float:
+    """Compute the L-infinity distance between two 1D float64 vectors."""
+    max_val = 0.0
+    for i in range(a.shape[0]):
+        d = abs(a[i] - b[i])
+        if d > max_val:
+            max_val = d
+    return max_val
+
+
+@jit(
+    float64(float64[:], float64[:]),
+    nopython=True,
+    fastmath=True,
+    boundscheck=False,
+)
+def compute_euclidean_dist_1d(a: NDArray, b: NDArray) -> float:
+    """Compute the Euclidean distance between two 1D float64 vectors."""
+    s = 0.0
+    for i in range(a.shape[0]):
+        d = a[i] - b[i]
+        s += d * d
+    return np.sqrt(s)
+
+
+@jit(
     float64[:](float64[:, :]),
     nopython=True,
     fastmath=True,
@@ -297,6 +328,10 @@ class NpConfiguration(Configuration):
 
     @classmethod
     def _dist(cls, pt, other, metric: str = "euclidean") -> float:
+        if metric == "max":
+            return compute_linf_dist_1d(pt.q, other.q)
+        if metric == "euclidean":
+            return compute_euclidean_dist_1d(pt.q, other.q)
         return cls._batch_dist(pt, [other], metric)[0]
 
     # TODO: change into specific function for one against many and many against many

@@ -62,6 +62,9 @@ class ConstraintSpec:
 class CompiledConstraintEvaluator(ABC):
     """Interface for pluggable compiled nonlinear constraint backends."""
 
+    # Subclasses that override batch_* with native/vectorized loops set this True.
+    has_native_batch: bool = False
+
     @abstractmethod
     def satisfied_vec(self, q_vec: NDArray) -> bool:
         """Return True iff all compiled nonlinear constraints hold at q_vec."""
@@ -85,6 +88,50 @@ class CompiledConstraintEvaluator(ABC):
           0 = failed/infeasible,
          -1 = needs fallback solver (e.g. SLSQP affine inequality repair).
         """
+
+    def batch_satisfied_vec(self, qs: NDArray) -> NDArray:
+        """Default loop fallback for batch nonlinear satisfaction over (M, D)."""
+        m = qs.shape[0]
+        out = np.empty(m, dtype=np.bool_)
+        for i in range(m):
+            out[i] = self.satisfied_vec(qs[i])
+        return out
+
+    def batch_satisfied_with_affine_vec(self, qs: NDArray, affine) -> NDArray:
+        """Default loop fallback for batch affine + nonlinear satisfaction over (M, D)."""
+        m = qs.shape[0]
+        out = np.empty(m, dtype=np.bool_)
+        for i in range(m):
+            out[i] = self.satisfied_with_affine_vec(qs[i], affine)
+        return out
+
+    def batch_edge_satisfied_res_vec(
+        self, q1s: NDArray, q2s: NDArray, resolution: float
+    ) -> NDArray:
+        """Default loop fallback for batch edge constraint checks over (M, D) pairs."""
+        m = q1s.shape[0]
+        out = np.empty(m, dtype=np.bool_)
+        for i in range(m):
+            out[i] = self.edge_satisfied_res_vec(q1s[i], q2s[i], resolution)
+        return out
+
+    def batch_project_backtracking_vec(
+        self, xs_init: NDArray, system, max_iters: int = 80, damping: float = 1e-6
+    ) -> Tuple[NDArray, NDArray]:
+        """Default loop fallback for batch backtracking projection over (M, D).
+
+        Returns ``(statuses, xs_out)`` where ``statuses`` has shape ``(M,)`` int8
+        (1 = converged, 0 = failed, -1 = needs fallback) and ``xs_out`` has shape ``(M, D)``.
+        """
+        m, d = xs_init.shape
+        statuses = np.empty(m, dtype=np.int8)
+        xs_out = np.empty((m, d), dtype=np.float64)
+        for i in range(m):
+            st, x = self.project_backtracking_vec(xs_init[i], system, max_iters, damping)
+            statuses[i] = st
+            if st == 1 and x is not None:
+                xs_out[i] = x
+        return statuses, xs_out
 
 
 def quat_wxyz_to_R(q) -> NDArray:

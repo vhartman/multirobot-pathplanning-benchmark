@@ -12,15 +12,64 @@ def segment_satisfied(
 ):
     """Check vertices, discretized edges and identical mode-switch states."""
     if not vertices_checked:
-        for idx, state in enumerate(segment):
+        n_seg = len(segment)
+        idx = 0
+        while idx < n_seg:
             if should_stop is not None and should_stop():
                 return False
-            if not provider.for_mode(state.mode).satisfied(state.q):
-                if failure_out is not None:
-                    failure_out[:] = [idx]
-                return False
+            mode = segment[idx].mode
+            end = idx + 1
+            while end < n_seg and segment[end].mode is mode:
+                end += 1
+            cs = provider.for_mode(mode)
+            if end - idx >= 4 and cs.has_fast_batch_eval:
+                arr = np.asarray([segment[k].q.state() for k in range(idx, end)], dtype=np.float64)
+                ok = cs.batch_satisfied(arr)
+                if not np.all(ok):
+                    bad = int(np.flatnonzero(~ok)[0])
+                    if failure_out is not None:
+                        failure_out[:] = [idx + bad]
+                    return False
+            else:
+                for k in range(idx, end):
+                    if should_stop is not None and should_stop():
+                        return False
+                    if not cs.satisfied(segment[k].q):
+                        if failure_out is not None:
+                            failure_out[:] = [k]
+                        return False
+            idx = end
     n_edges = len(segment) - 1
     if n_edges <= 0:
+        return True
+    if failure_out is None and should_stop is None:
+        # Fast batched edge validation over contiguous same-mode runs (e.g. path certification).
+        idx = 0
+        while idx < n_edges:
+            left, right = segment[idx], segment[idx + 1]
+            if left.mode != right.mode:
+                if not np.array_equal(left.q.state(), right.q.state()):
+                    return False
+                idx += 1
+                continue
+            mode = left.mode
+            end = idx + 1
+            while end < n_edges and segment[end].mode == mode and segment[end + 1].mode == mode:
+                end += 1
+            cs = provider.for_mode(mode)
+            if cs.has_nonlinear:
+                if end - idx >= 4 and cs.has_fast_batch_eval:
+                    a1 = np.asarray([segment[k].q.state() for k in range(idx, end)], dtype=np.float64)
+                    a2 = np.asarray([segment[k + 1].q.state() for k in range(idx, end)], dtype=np.float64)
+                    if not np.all(cs.batch_edge_satisfied(a1, a2, resolution, endpoints_checked=True)):
+                        return False
+                else:
+                    for k in range(idx, end):
+                        if not cs.edge_satisfied(
+                            segment[k].q, segment[k + 1].q, resolution, endpoints_checked=True
+                        ):
+                            return False
+            idx = end
         return True
     # Check edges in breadth-first binary order so long curved chords fail fast
     # near their midpoint before checking every short sub-edge sequentially.

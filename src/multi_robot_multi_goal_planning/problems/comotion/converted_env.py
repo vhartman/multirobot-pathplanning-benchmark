@@ -4,7 +4,7 @@ import json
 from dataclasses import asdict, fields
 from pathlib import Path
 import numpy as np
-from ..core.configuration import config_dist, NpConfiguration
+from ..core.configuration import config_dist, NpConfiguration, compute_linf_dist_1d
 from ..costs.joint_space import JointSpaceLength
 from ..core.goals import SingleGoal, GoalSet
 from .scene import CoMotionScene
@@ -20,6 +20,8 @@ from ..planning_env import (
 
 
 class ConvertedPrimitiveEnvironment(BaseProblem):
+    has_fast_batch_collision = True
+
     def __init__(self, source):
         if getattr(source, 'constraints', []) or any(t.constraints for t in source.tasks):
             raise NotImplementedError('Path constraints need a native constraint implementation')
@@ -143,49 +145,54 @@ class ConvertedPrimitiveEnvironment(BaseProblem):
         resolution = self.collision_resolution if resolution is None else resolution
         if not np.isfinite(resolution) or resolution <= 0:
             raise ValueError('Invalid collision resolution')
-        N = max(2, int(config_dist(q1, q2, 'max') / resolution) + 1) if N is None else N
+        a = q1.q if type(q1) is NpConfiguration else q1.state()
+        b = q2.q if type(q2) is NpConfiguration else q2.state()
+        N = max(2, int(compute_linf_dist_1d(a, b) / resolution) + 1) if N is None else N
         N_max = N if N_max is None else min(N, N_max)
         if N < 2 or not 0 <= N_start <= N_max <= N:
             raise ValueError('Invalid edge sample range')
-        return self.scene.edge_valid(q1.state(), q2.state(), m, N, N_start,
+        return self.scene.edge_valid(a, b, m, N, N_start,
                                      N_max, include_endpoints, tolerance)
 
     def batch_is_collision_free(self, qs, mode=None, collision_tolerance=None):
         return self.scene.batch_valid(qs, mode, collision_tolerance)
 
-    def batch_is_edge_collision_free(self, edges, *, include_endpoints=False):
-        """Batch same-mode edge samples on the scalar checker's exact lattice.
+    def batch_is_edge_collision_free(self, edges, *, include_endpoints=False, resolution=None, tolerance=None):
+        """Batch same-mode edges directly through CoMotion's native C++ batch_edge_valid.
 
-        Consecutive mode groups retain attachment-update order. Each wave checks
-        at most sixteen binary-ordered samples per surviving edge.
+        Consecutive mode groups retain attachment-update order and check the exact
+        same binary lattice as is_edge_collision_free.
         """
-        resolution = self.collision_resolution
+        resolution = self.collision_resolution if resolution is None else resolution
         if not np.isfinite(resolution) or resolution <= 0:
             raise ValueError('Invalid collision resolution')
-        free = np.ones(len(edges), dtype=bool)
+        if not edges:
+            return np.empty(0, dtype=bool)
+        free = np.empty(len(edges), dtype=bool)
+        dim = self.scene._dim
+        inv_res = 1.0 / resolution
         begin = 0
         while begin < len(edges):
             mode = edges[begin][2]
             end = begin + 1
             while end < len(edges) and edges[end][2] is mode:
                 end += 1
-            work = []
-            for a, b, _ in edges[begin:end]:
-                n = max(2, int(config_dist(a, b, 'max') / resolution) + 1)
-                indices = [i for i in generate_binary_search_indices(n)
-                           if include_endpoints or i not in (0, n - 1)]
-                work.append((a.state(), b.state() - a.state(), np.asarray(indices) / (n - 1)))
-            for offset in range(0, max((len(w[2]) for w in work), default=0), 16):
-                rows, owners = [], []
-                for i, (a, delta, ts) in enumerate(work, begin):
-                    if free[i] and offset < len(ts):
-                        chunk = ts[offset:offset + 16]
-                        rows.append(a + chunk[:, None] * delta)
-                        owners.extend([i] * len(chunk))
-                if not rows:
-                    break
-                valid = self.batch_is_collision_free(np.concatenate(rows), mode)
-                np.logical_and.at(free, np.asarray(owners), valid)
+            count = end - begin
+            starts = np.empty((count, dim), dtype=np.float64)
+            ends = np.empty((count, dim), dtype=np.float64)
+            counts = np.empty(count, dtype=np.int32)
+            for k, (a_cfg, b_cfg, _) in enumerate(edges[begin:end]):
+                a = a_cfg.q if type(a_cfg) is NpConfiguration else (a_cfg.state() if hasattr(a_cfg, 'state') else np.asarray(a_cfg, dtype=np.float64))
+                b = b_cfg.q if type(b_cfg) is NpConfiguration else (b_cfg.state() if hasattr(b_cfg, 'state') else np.asarray(b_cfg, dtype=np.float64))
+                starts[k] = a
+                ends[k] = b
+                n = int(compute_linf_dist_1d(a, b) * inv_res) + 1
+                counts[k] = 2 if n < 2 else n
+            free[begin:end] = self.scene.batch_edge_valid(
+                starts, ends, mode, counts,
+                include_endpoints=include_endpoints,
+                tolerance=tolerance,
+            )
             begin = end
         return free
 

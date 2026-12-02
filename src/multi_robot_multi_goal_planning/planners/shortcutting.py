@@ -217,16 +217,34 @@ def _check_shortcut(env, candidate, resolution, tolerance, observe_failure, orde
     return free, failure
 
 
-def _interpolate_compatible_path(env, path, spacing, resolution, tolerance, constraints=None):
-    """Keep mode boundaries intact; retain raw edges if subdivision is invalid."""
+# The last path robot_mode_shortcut returned, its env, a snapshot of its states, and the settings it was validated
+# with. Its edges passed this call's checks (the path check below or the shortcut checks), so when the next call gets
+# the same path back and subdivides nothing, the full path check would only repeat them.
+_certified = None
+
+
+def _path_snapshot(path):
+    return (b"".join(state.q.state().tobytes() for state in path), tuple(id(state.mode) for state in path))
+
+
+def _interpolate_compatible_path(env, path, spacing, resolution, tolerance, constraints=None, certified=False):
+    """Keep mode boundaries intact; retain raw edges if subdivision is invalid.
+
+    certified: the path's edges already passed these checks at these settings (the previous call's output); if no
+    edge is subdivided the dense path equals it and is returned without checking it again.
+    """
     dense = []
+    subdivided = False
     for start, end in zip(path, path[1:]):
         steps = (max(1, int(config_dist(start.q, end.q, "max") / spacing))
                  if start.mode == end.mode else 1)
+        subdivided |= steps > 1
         delta = (end.q.state() - start.q.state()) / steps
         for k in range(steps):
             dense.append(State(start.q.from_flat(start.q.state() + delta * k), start.mode))
     dense.append(State(path[-1].q.from_flat(path[-1].q.state().copy()), path[-1].mode))
+    if certified and not subdivided:
+        return dense
     options = dict(resolution=resolution, tolerance=tolerance,
                    check_start_and_end=True, check_edges_in_order=True, binary_order=False)
     if ((constraints is None or segment_satisfied(constraints, dense, resolution))
@@ -343,9 +361,18 @@ def robot_mode_shortcut(
     # Keep the original edge partition. The input edges have already been
     # collision checked, while joining collinear edges changes the collision
     # checker's discretization and can turn a certified path into an invalid one.
+    global _certified
+    certify_key = (interpolation_resolution, resolution, tolerance, has_nonlinear)
+    certified = (
+        _certified is not None
+        and _certified[0] is path
+        and _certified[1] is env
+        and _certified[3] == certify_key
+        and _certified[2] == _path_snapshot(path)
+    )
     new_path = _interpolate_compatible_path(
         env, path, interpolation_resolution, resolution, tolerance,
-        constraints if has_nonlinear else None,
+        constraints if has_nonlinear else None, certified=certified,
     )
     if has_nonlinear:
         nonlinear_prefix = np.r_[0, np.cumsum([
@@ -383,6 +410,7 @@ def robot_mode_shortcut(
     runs_used = [[0] * len(r) for r in runs]
 
     if not any(runs) and not coordinate_policy:
+        _certified = (new_path, env, _path_snapshot(new_path), certify_key)
         return new_path, [costs, times]
 
     proposer = (CompatibleSubsetProposer(
@@ -654,6 +682,7 @@ def robot_mode_shortcut(
     assert np.linalg.norm(new_path[-1].q.state() - path[-1].q.state()) < 1e-6
     assert np.linalg.norm(new_path[0].q.state() - path[0].q.state()) < 1e-6
 
+    _certified = (new_path, env, _path_snapshot(new_path), certify_key)
     return new_path, [costs, times]
 
 

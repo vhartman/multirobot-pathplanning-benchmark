@@ -85,6 +85,7 @@ class ConstraintSet:
         self._fixed_affine = OrderedDict()
         self._compiled_nl = _UNSET
         self._compiled_backend = _UNSET
+        self._endpoint_memo = {}
 
     def _get_compiled_nl(self):
         backend = getattr(self.env, "_constraint_backend", "numba")
@@ -176,6 +177,137 @@ class ConstraintSet:
                 return False
         return True
 
+    @property
+    def has_fast_batch_eval(self) -> bool:
+        """True when batch_satisfied / batch_project / batch_edge_satisfied use compiled batch kernels."""
+        if self._check_tight_aff:
+            return False
+        if not self._nl_all:
+            return True
+        comp = self._get_compiled_nl()
+        return comp is not None and getattr(comp, "has_native_batch", False)
+
+    @staticmethod
+    def _to_2d(qs):
+        if isinstance(qs, np.ndarray):
+            arr = qs if qs.dtype == np.float64 else np.asarray(qs, dtype=np.float64)
+            return arr.reshape(1, -1) if arr.ndim == 1 else arr
+        if not qs:
+            return np.empty((0, 0), dtype=np.float64)
+        return np.asarray([q.state() if hasattr(q, "state") else q for q in qs], dtype=np.float64)
+
+    def batch_satisfied(self, qs, fixed=None):
+        """Evaluate satisfaction for a batch of configurations (2D ndarray or sequence of Configurations).
+
+        Uses compiled batch kernels when available; falls back to a scalar loop otherwise.
+        """
+        arr = self._to_2d(qs)
+        m = arr.shape[0]
+        if m == 0:
+            return np.empty(0, dtype=np.bool_)
+        mask = np.ones(m, dtype=np.bool_)
+        if fixed:
+            n = arr.shape[1]
+            for i, value in fixed.items():
+                if i < 0 or i >= n:
+                    raise ValueError("Pinned coordinate outside configuration")
+                mask &= np.abs(arr[:, i] - value) <= 1e-8
+            if not np.any(mask):
+                return mask
+        aff = self._affine
+        if aff is None:
+            aff = self.affine
+        if not self._check_tight_aff:
+            if not self._nl_all:
+                if np.all(mask):
+                    return aff.batch_satisfied(arr)
+                idx = np.flatnonzero(mask)
+                mask[idx] = aff.batch_satisfied(arr[idx])
+                return mask
+            comp = self._get_compiled_nl()
+            if comp is not None:
+                if np.all(mask):
+                    return comp.batch_satisfied_with_affine_vec(arr, aff)
+                idx = np.flatnonzero(mask)
+                mask[idx] = comp.batch_satisfied_with_affine_vec(arr[idx], aff)
+                return mask
+        # Scalar fallback for uncompiled or tight-tolerance constraints
+        start_pos = self.env.get_start_pos()
+        is_arr = isinstance(qs, np.ndarray)
+        for i in np.flatnonzero(mask):
+            q = start_pos.from_flat(arr[i]) if is_arr else qs[i]
+            mask[i] = self.satisfied(q, fixed)
+        return mask
+
+    def batch_edge_satisfied(self, q1s, q2s, resolution=None, *, endpoints_checked=False):
+        """Evaluate constraint satisfaction along M straight edges (2D ndarrays or sequences of Configurations).
+
+        Uses compiled batch kernels when available; falls back to a scalar loop otherwise.
+        """
+        a1 = self._to_2d(q1s)
+        a2 = self._to_2d(q2s)
+        m = a1.shape[0]
+        if m == 0:
+            return np.empty(0, dtype=np.bool_)
+        mask = np.ones(m, dtype=np.bool_)
+        if not endpoints_checked:
+            mask &= self.batch_satisfied(a1)
+            if np.any(mask):
+                idx = np.flatnonzero(mask)
+                mask[idx] &= self.batch_satisfied(a2[idx])
+            if not np.any(mask):
+                return mask
+        if not self.has_nonlinear:
+            return mask
+        resolution = self.env.collision_resolution if resolution is None else resolution
+        if not np.isfinite(resolution) or resolution <= 0:
+            raise ValueError("Constraint edge resolution must be positive and finite")
+        comp = self._get_compiled_nl()
+        if comp is not None:
+            if np.all(mask):
+                return comp.batch_edge_satisfied_res_vec(a1, a2, resolution)
+            idx = np.flatnonzero(mask)
+            mask[idx] &= comp.batch_edge_satisfied_res_vec(a1[idx], a2[idx], resolution)
+            return mask
+        # Scalar fallback
+        start_pos = self.env.get_start_pos()
+        is_arr1 = isinstance(q1s, np.ndarray)
+        is_arr2 = isinstance(q2s, np.ndarray)
+        for i in np.flatnonzero(mask):
+            q1 = start_pos.from_flat(a1[i]) if is_arr1 else q1s[i]
+            q2 = start_pos.from_flat(a2[i]) if is_arr2 else q2s[i]
+            mask[i] = self.edge_satisfied(q1, q2, resolution, endpoints_checked=True)
+        return mask
+
+    def edge_levels_satisfied(self, q1, q2, depth, resolution=None):
+        """A necessary condition of edge_satisfied: its first `depth` bisection levels (compiled nonlinear constraints
+        only; True when there are none or they are not compiled)."""
+        if not self.has_nonlinear:
+            return True
+        comp = self._get_compiled_nl()
+        if comp is None or not hasattr(comp, "edge_levels_vec"):
+            return True
+        resolution = self.env.collision_resolution if resolution is None else resolution
+        return comp.edge_levels_vec(q1.state(), q2.state(), resolution, depth)
+
+    _ENDPOINT_MEMO_SIZE = 1 << 16
+
+    def _endpoint_satisfied(self, q):
+        """satisfied(q), remembered per configuration object for the endpoint checks of edges (tree edges re-check
+        the same nodes many times). Exact: the entry keeps q alive (so its id is not reused) and stores q's state
+        bytes, which must match (configurations can be edited in place)."""
+        memo = self._endpoint_memo
+        key = id(q)
+        b = q.state().tobytes()
+        e = memo.get(key)
+        if e is not None and e[1] == b:
+            return e[2]
+        r = self.satisfied(q)
+        memo[key] = (q, b, r)
+        if len(memo) > self._ENDPOINT_MEMO_SIZE:
+            memo.pop(next(iter(memo)))
+        return r
+
     def edge_satisfied(self, q1, q2, resolution=None, should_stop=None, *, endpoints_checked=False):
         """Check the straight segment; nonlinear feasibility is discretized.
 
@@ -185,7 +317,7 @@ class ConstraintSet:
         """
         if should_stop is not None and should_stop():
             return False
-        if not endpoints_checked and (not self.satisfied(q1) or not self.satisfied(q2)):
+        if not endpoints_checked and (not self._endpoint_satisfied(q1) or not self._endpoint_satisfied(q2)):
             return False
         if not self.has_nonlinear:
             return True
@@ -292,6 +424,82 @@ class ConstraintSet:
         if candidate is None or not self.satisfied(candidate, fixed):
             return None
         return candidate
+
+    def batch_project_vec(self, xs, fixed=None, *, nonlinear_method="backtracking"):
+        """Project a batch of flat vectors (M, D); returns ``(ok_mask[M], xs_out[M, D])``.
+
+        Uses compiled batch projection when available; falls back row-by-row for
+        uncompiled constraints, SLSQP, or rows needing affine inequality repair (status == -1).
+        """
+        if nonlinear_method not in ("backtracking", "slsqp_bands"):
+            raise ValueError("Unknown nonlinear projection method")
+        arr = self._to_2d(xs)
+        m = arr.shape[0]
+        if m == 0:
+            d = len(self.env.get_start_pos().state())
+            return np.empty(0, dtype=np.bool_), np.empty((0, d), dtype=np.float64)
+        d = arr.shape[1]
+        ok = self.batch_satisfied(arr, fixed)
+        out = np.empty((m, d), dtype=np.float64)
+        if np.any(ok):
+            out[ok] = arr[ok]
+        todo = np.flatnonzero(~ok)
+        if len(todo) == 0:
+            return ok, out
+
+        system = self._affine_system(fixed) if fixed else self.affine
+        if not self.has_nonlinear:
+            sub_ok, sub_out = system.batch_project(arr[todo])
+            if self._check_tight_aff and np.any(sub_ok):
+                hit = np.flatnonzero(sub_ok)
+                start_pos = self.env.get_start_pos()
+                for h_i in hit:
+                    if not self.satisfied(start_pos.from_flat(sub_out[h_i]), fixed):
+                        sub_ok[h_i] = False
+            ok[todo] = sub_ok
+            if np.any(sub_ok):
+                out[todo[sub_ok]] = sub_out[sub_ok]
+            return ok, out
+
+        if nonlinear_method == "backtracking":
+            comp = self._get_compiled_nl()
+            if comp is not None:
+                statuses, sub_out = comp.batch_project_backtracking_vec(arr[todo], system)
+                conv = statuses == 1
+                if np.any(conv):
+                    c_idx = todo[conv]
+                    out[c_idx] = sub_out[conv]
+                    if self._check_tight_aff:
+                        start_pos = self.env.get_start_pos()
+                        for k_i in c_idx:
+                            ok[k_i] = self.satisfied(start_pos.from_flat(out[k_i]), fixed)
+                    else:
+                        ok[c_idx] = True
+                need_fb = np.flatnonzero(statuses == -1)
+                if len(need_fb):
+                    start_pos = self.env.get_start_pos()
+                    for fb_i in need_fb:
+                        orig_i = todo[fb_i]
+                        cand = self.project(start_pos.from_flat(arr[orig_i]), fixed, nonlinear_method=nonlinear_method)
+                        if cand is not None:
+                            ok[orig_i] = True
+                            out[orig_i] = cand.state()
+                return ok, out
+
+        # Scalar fallback for uncompiled constraints or slsqp_bands
+        start_pos = self.env.get_start_pos()
+        for orig_i in todo:
+            cand = self.project(start_pos.from_flat(arr[orig_i]), fixed, nonlinear_method=nonlinear_method)
+            if cand is not None:
+                ok[orig_i] = True
+                out[orig_i] = cand.state()
+        return ok, out
+
+    def batch_project(self, qs, fixed=None, *, nonlinear_method="backtracking"):
+        """Project a sequence of Configurations or 2D array; returns list of Configuration | None."""
+        ok, out = self.batch_project_vec(qs, fixed, nonlinear_method=nonlinear_method)
+        start_pos = self.env.get_start_pos()
+        return [start_pos.from_flat(out[i]) if ok[i] else None for i in range(len(ok))]
 
 
 class ConstraintProvider:

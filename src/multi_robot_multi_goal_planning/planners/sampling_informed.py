@@ -78,6 +78,10 @@ class InformedSampling:
     independent. Short chains are correlated, not IID uniform samples.
     """
 
+    # Equality geometry per (constraint set, pinned coordinates). Scenes with many modes and transitions cycle through
+    # more than 64 keys (52-DoF two carriers: 23% misses at 64), and each miss refactors the affine system.
+    AFFINE_GEOMETRY_CACHE = 512
+
     def __init__(
         self,
         env: BaseProblem,
@@ -838,7 +842,7 @@ class InformedSampling:
             else:
                 self.affine_geometry_stats['misses'] += 1
                 self._affine_geometry[key] = AffineInformedSetup(active, fixed)
-                if len(self._affine_geometry) > 64:
+                if len(self._affine_geometry) > self.AFFINE_GEOMETRY_CACHE:
                     self._affine_geometry.popitem(last=False)
             setup = self._affine_geometry[key]
         warmup = 2 if seed_q is not None else None
@@ -986,18 +990,58 @@ class InformedSampling:
                         if len(samples) == sample_limit:
                             return samples
                 else:
-                    for row in self._filter_by_bounds_and_cost(rows, endpoints, budget):
-                        q = self.env.start_pos.from_flat(row.copy())
-                        state = State(q, mode)
-                        if (self.include_lb
-                                and not self.can_improve(state, path, start, end, segment_costs, g)):
-                            continue
-                        if not self.env.is_collision_free(q, mode):
-                            continue
-                        samples.append(state)
-                        found = True
-                        if len(samples) == sample_limit:
-                            return samples
+                    filtered = self._filter_by_bounds_and_cost(rows, endpoints, budget)
+                    need = sample_limit - len(samples)
+                    if (
+                        need > 1
+                        and len(filtered) >= 8
+                        and getattr(self.env, "has_fast_batch_collision", False)
+                    ):
+                        # Only batch when multiple samples are needed (avoids discarding
+                        # extra valid hits in a SIMD wave when sample_limit == 1).
+                        if self.include_lb:
+                            cand_states = []
+                            cand_rows = []
+                            for row in filtered:
+                                q = self.env.start_pos.from_flat(row.copy())
+                                state = State(q, mode)
+                                if self.can_improve(state, path, start, end, segment_costs, g):
+                                    cand_states.append(state)
+                                    cand_rows.append(row)
+                            if cand_rows:
+                                arr = np.asarray(cand_rows, dtype=np.float64)
+                                wave = max(8, min(len(arr), 2 * need))
+                                for w0 in range(0, len(arr), wave):
+                                    valid = self.env.batch_is_collision_free(arr[w0 : w0 + wave], mode)
+                                    for idx_v in np.flatnonzero(valid):
+                                        samples.append(cand_states[w0 + int(idx_v)])
+                                        found = True
+                                        if len(samples) == sample_limit:
+                                            return samples
+                        else:
+                            wave = max(8, min(len(filtered), 2 * need))
+                            for w0 in range(0, len(filtered), wave):
+                                chunk = filtered[w0 : w0 + wave]
+                                valid = self.env.batch_is_collision_free(chunk, mode)
+                                for idx_v in np.flatnonzero(valid):
+                                    q = self.env.start_pos.from_flat(chunk[idx_v])
+                                    samples.append(State(q, mode))
+                                    found = True
+                                    if len(samples) == sample_limit:
+                                        return samples
+                    else:
+                        for row in filtered:
+                            q = self.env.start_pos.from_flat(row.copy())
+                            state = State(q, mode)
+                            if (self.include_lb
+                                    and not self.can_improve(state, path, start, end, segment_costs, g)):
+                                continue
+                            if not self.env.is_collision_free(q, mode):
+                                continue
+                            samples.append(state)
+                            found = True
+                            if len(samples) == sample_limit:
+                                return samples
                 if found:
                     break
         # Visualize graph samples per robot (first two or three coordinates).
@@ -1173,25 +1217,55 @@ class InformedSampling:
                         found = True
                         break
                 else:
-                    for row in self._filter_by_bounds_and_cost(rows, endpoints, budget):
-                        q = self.env.start_pos.from_flat(row.copy())
-                        if not self.env.is_collision_free(q, mode):
-                            continue
-                        next_modes = self.env.get_next_modes(q, mode)
-                        if validate_successor is not None and next_ids and not any(
-                            tuple(m.task_ids) == tuple(next_ids) and validate_successor(q, m)
-                            for m in next_modes
-                        ):
-                            continue
-                        improving = [m for m in next_modes if not self.include_lb
-                                     or self.can_transition_improve((q, mode, m), path, start, end, g)]
-                        if not improving:
-                            continue
-                        transitions.append((q, mode, improving))
-                        if len(transitions) == sample_limit:
-                            return transitions
-                        found = True
-                        break
+                    filtered = self._filter_by_bounds_and_cost(rows, endpoints, budget)
+                    if (
+                        sample_limit - len(transitions) > 1
+                        and len(filtered) >= 8
+                        and getattr(self.env, "has_fast_batch_collision", False)
+                    ):
+                        wave = min(len(filtered), 8)
+                        for w0 in range(0, len(filtered), wave):
+                            chunk = filtered[w0 : w0 + wave]
+                            valid = self.env.batch_is_collision_free(chunk, mode)
+                            for idx_v in np.flatnonzero(valid):
+                                q = self.env.start_pos.from_flat(chunk[idx_v])
+                                next_modes = self.env.get_next_modes(q, mode)
+                                if validate_successor is not None and next_ids and not any(
+                                    tuple(m.task_ids) == tuple(next_ids) and validate_successor(q, m)
+                                    for m in next_modes
+                                ):
+                                    continue
+                                improving = [m for m in next_modes if not self.include_lb
+                                             or self.can_transition_improve((q, mode, m), path, start, end, g)]
+                                if not improving:
+                                    continue
+                                transitions.append((q, mode, improving))
+                                if len(transitions) == sample_limit:
+                                    return transitions
+                                found = True
+                                break
+                            if found:
+                                break
+                    else:
+                        for row in filtered:
+                            q = self.env.start_pos.from_flat(row.copy())
+                            if not self.env.is_collision_free(q, mode):
+                                continue
+                            next_modes = self.env.get_next_modes(q, mode)
+                            if validate_successor is not None and next_ids and not any(
+                                tuple(m.task_ids) == tuple(next_ids) and validate_successor(q, m)
+                                for m in next_modes
+                            ):
+                                continue
+                            improving = [m for m in next_modes if not self.include_lb
+                                         or self.can_transition_improve((q, mode, m), path, start, end, g)]
+                            if not improving:
+                                continue
+                            transitions.append((q, mode, improving))
+                            if len(transitions) == sample_limit:
+                                return transitions
+                            found = True
+                            break
                 if found:
                     break
         return transitions

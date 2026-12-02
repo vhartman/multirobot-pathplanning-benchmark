@@ -611,6 +611,75 @@ def _edge_satisfied_res_nb(
 
 
 @njit(cache=True, boundscheck=False)
+def _edge_levels_nb(
+    q1, q2, steps, depth,
+    ch_start, ch_end, pre_t, pre_R, q_idx, jkind, jaxis, post_t, post_R,
+    c_kind, c_f0, c_f1, c_axis, c_rows, c_mat, c_vec, c_tol, c_scalar,
+    active_mask, p_buf, R_buf, frame_done,
+):
+    """The points of the first `depth` levels of _edge_satisfied_nb's bisection of [0, steps] (mid = (lo + hi) >> 1,
+    q1 + delta * (mid * (1 / steps))): the same configurations and predicates (_check_all_constraints_nb), so a
+    violation here is a violation of the full check. At most 2**depth - 1 points."""
+    n = q1.shape[0]
+    if c_kind.shape[0] == 0 or steps <= 1:
+        return True
+    inv_steps = 1.0 / float(steps)
+    q_mid = np.empty(n, dtype=np.float64)
+    lo_s = np.empty(64, dtype=np.int64)
+    hi_s = np.empty(64, dtype=np.int64)
+    d_s = np.empty(64, dtype=np.int64)
+    lo_s[0] = 0
+    hi_s[0] = steps
+    d_s[0] = 1
+    sp = 1
+    while sp > 0:
+        sp -= 1
+        lo = lo_s[sp]
+        hi = hi_s[sp]
+        d = d_s[sp]
+        if hi - lo <= 1 or d > depth:
+            continue
+        mid = (lo + hi) >> 1
+        u = float(mid) * inv_steps
+        for i in range(n):
+            q_mid[i] = q1[i] + (q2[i] - q1[i]) * u
+        if not _check_all_constraints_nb(
+            q_mid, ch_start, ch_end, pre_t, pre_R, q_idx, jkind, jaxis, post_t, post_R,
+            c_kind, c_f0, c_f1, c_axis, c_rows, c_mat, c_vec, c_tol, c_scalar,
+            active_mask, p_buf, R_buf, frame_done,
+        ):
+            return False
+        lo_s[sp] = mid; hi_s[sp] = hi; d_s[sp] = d + 1; sp += 1
+        lo_s[sp] = lo; hi_s[sp] = mid; d_s[sp] = d + 1; sp += 1
+    return True
+
+
+@njit(cache=True, boundscheck=False)
+def _edge_levels_res_nb(
+    q1, q2, resolution, depth,
+    ch_start, ch_end, pre_t, pre_R, q_idx, jkind, jaxis, post_t, post_R,
+    c_kind, c_f0, c_f1, c_axis, c_rows, c_mat, c_vec, c_tol, c_scalar,
+    active_mask, p_buf, R_buf, frame_done,
+):
+    """_edge_levels_nb with the step count of _edge_satisfied_res_nb (same arithmetic)."""
+    n = q1.shape[0]
+    max_d = 0.0
+    for i in range(n):
+        d = abs(q2[i] - q1[i])
+        if d > max_d:
+            max_d = d
+    steps = int(math.ceil(max_d / resolution))
+    if steps < 2:
+        steps = 2
+    return _edge_levels_nb(
+        q1, q2, steps, depth,
+        ch_start, ch_end, pre_t, pre_R, q_idx, jkind, jaxis, post_t, post_R,
+        c_kind, c_f0, c_f1, c_axis, c_rows, c_mat, c_vec, c_tol, c_scalar,
+        active_mask, p_buf, R_buf, frame_done,
+    )
+
+
+@njit(cache=True, boundscheck=False)
 def _satisfied_combined_nb(
     q, lower, upper, A, b, G, h,
     ch_start, ch_end, pre_t, pre_R, q_idx, jkind, jaxis, post_t, post_R,
@@ -1060,8 +1129,96 @@ def _project_backtracking_nb(
     return 0, np.empty(0, dtype=np.float64)
 
 
+@njit(cache=True, boundscheck=False)
+def _batch_satisfied_nb(
+    qs,
+    ch_start, ch_end, pre_t, pre_R, q_idx, jkind, jaxis, post_t, post_R,
+    c_kind, c_f0, c_f1, c_axis, c_rows, c_mat, c_vec, c_tol, c_scalar,
+    active_mask, p_buf, R_buf, frame_done,
+):
+    m = qs.shape[0]
+    out = np.empty(m, dtype=np.bool_)
+    for i in range(m):
+        out[i] = _check_all_constraints_nb(
+            qs[i],
+            ch_start, ch_end, pre_t, pre_R, q_idx, jkind, jaxis, post_t, post_R,
+            c_kind, c_f0, c_f1, c_axis, c_rows, c_mat, c_vec, c_tol, c_scalar,
+            active_mask, p_buf, R_buf, frame_done,
+        )
+    return out
+
+
+@njit(cache=True, boundscheck=False)
+def _batch_satisfied_combined_nb(
+    qs, lower, upper, A, b, G, h,
+    ch_start, ch_end, pre_t, pre_R, q_idx, jkind, jaxis, post_t, post_R,
+    c_kind, c_f0, c_f1, c_axis, c_rows, c_mat, c_vec, c_tol, c_scalar,
+    active_mask, p_buf, R_buf, frame_done,
+):
+    m = qs.shape[0]
+    out = np.empty(m, dtype=np.bool_)
+    for i in range(m):
+        q = qs[i]
+        if not _affine_satisfied_nb(q, lower, upper, A, b, G, h, 1e-8):
+            out[i] = False
+        else:
+            out[i] = _check_all_constraints_nb(
+                q,
+                ch_start, ch_end, pre_t, pre_R, q_idx, jkind, jaxis, post_t, post_R,
+                c_kind, c_f0, c_f1, c_axis, c_rows, c_mat, c_vec, c_tol, c_scalar,
+                active_mask, p_buf, R_buf, frame_done,
+            )
+    return out
+
+
+@njit(cache=True, boundscheck=False)
+def _batch_edge_satisfied_res_nb(
+    q1s, q2s, resolution,
+    ch_start, ch_end, pre_t, pre_R, q_idx, jkind, jaxis, post_t, post_R,
+    c_kind, c_f0, c_f1, c_axis, c_rows, c_mat, c_vec, c_tol, c_scalar, c_max_angle,
+):
+    m = q1s.shape[0]
+    out = np.empty(m, dtype=np.bool_)
+    for i in range(m):
+        out[i] = _edge_satisfied_res_nb(
+            q1s[i], q2s[i], resolution,
+            ch_start, ch_end, pre_t, pre_R, q_idx, jkind, jaxis, post_t, post_R,
+            c_kind, c_f0, c_f1, c_axis, c_rows, c_mat, c_vec, c_tol, c_scalar, c_max_angle,
+        )
+    return out
+
+
+@njit(cache=True, boundscheck=False)
+def _batch_project_backtracking_nb(
+    xs_init, max_iters, damping,
+    origin, Z, lower, upper, A, b, G, h,
+    ch_start, ch_end, pre_t, pre_R, q_idx, jkind, jaxis, post_t, post_R,
+    c_kind, c_f0, c_f1, c_axis, c_rows, c_mat, c_vec, c_tol, c_scalar,
+    total_rows,
+):
+    m = xs_init.shape[0]
+    d = xs_init.shape[1]
+    statuses = np.empty(m, dtype=np.int8)
+    xs_out = np.empty((m, d), dtype=np.float64)
+    for i in range(m):
+        st, x = _project_backtracking_nb(
+            xs_init[i], max_iters, damping,
+            origin, Z, lower, upper, A, b, G, h,
+            ch_start, ch_end, pre_t, pre_R, q_idx, jkind, jaxis, post_t, post_R,
+            c_kind, c_f0, c_f1, c_axis, c_rows, c_mat, c_vec, c_tol, c_scalar,
+            total_rows,
+        )
+        statuses[i] = st
+        if st == 1:
+            for j in range(d):
+                xs_out[i, j] = x[j]
+    return statuses, xs_out
+
+
 class NumbaConstraintEvaluator(CompiledConstraintEvaluator):
     """Numba-compiled implementation of ``CompiledConstraintEvaluator``."""
+
+    has_native_batch = True
 
     def __init__(self, program: PackedConstraintProgram):
         self.program = program
@@ -1144,6 +1301,21 @@ class NumbaConstraintEvaluator(CompiledConstraintEvaluator):
             self.c_mat, self.c_vec, self.c_tol, self.c_scalar, self.c_max_angle,
         )
 
+    def edge_levels_vec(self, q1_vec, q2_vec, resolution, depth):
+        """The first `depth` bisection levels of the points edge_satisfied_res_vec(q1, q2, resolution) checks."""
+        if type(q1_vec) is not np.ndarray or q1_vec.dtype != np.float64:
+            q1_vec = np.asarray(q1_vec, dtype=np.float64).reshape(-1)
+        if type(q2_vec) is not np.ndarray or q2_vec.dtype != np.float64:
+            q2_vec = np.asarray(q2_vec, dtype=np.float64).reshape(-1)
+        return _edge_levels_res_nb(
+            q1_vec, q2_vec, float(resolution), int(depth),
+            self.ch_start, self.ch_end, self.pre_t, self.pre_R,
+            self.q_idx, self.jkind, self.jaxis, self.post_t, self.post_R,
+            self.c_kind, self.c_f0, self.c_f1, self.c_axis, self.c_rows,
+            self.c_mat, self.c_vec, self.c_tol, self.c_scalar,
+            self._active_all, self._p_buf, self._R_buf, self._frame_done,
+        )
+
     def project_backtracking_vec(self, x_init, system, max_iters=80, damping=1e-6):
         if not system.consistent:
             return 0, None
@@ -1160,6 +1332,76 @@ class NumbaConstraintEvaluator(CompiledConstraintEvaluator):
             self.total_rows,
         )
         return int(status), (x_out if status == 1 else None)
+
+    def batch_satisfied_vec(self, qs):
+        arr = qs if (isinstance(qs, np.ndarray) and qs.dtype == np.float64 and qs.ndim == 2) else np.asarray(qs, dtype=np.float64)
+        if arr.ndim == 1:
+            arr = arr.reshape(1, -1)
+        if arr.shape[0] == 0:
+            return np.empty(0, dtype=np.bool_)
+        return _batch_satisfied_nb(
+            arr,
+            self.ch_start, self.ch_end, self.pre_t, self.pre_R,
+            self.q_idx, self.jkind, self.jaxis, self.post_t, self.post_R,
+            self.c_kind, self.c_f0, self.c_f1, self.c_axis, self.c_rows,
+            self.c_mat, self.c_vec, self.c_tol, self.c_scalar,
+            self._active_all,
+            self._p_buf, self._R_buf, self._frame_done,
+        )
+
+    def batch_satisfied_with_affine_vec(self, qs, affine):
+        arr = qs if (isinstance(qs, np.ndarray) and qs.dtype == np.float64 and qs.ndim == 2) else np.asarray(qs, dtype=np.float64)
+        if arr.ndim == 1:
+            arr = arr.reshape(1, -1)
+        if arr.shape[0] == 0:
+            return np.empty(0, dtype=np.bool_)
+        return _batch_satisfied_combined_nb(
+            arr, affine._lower, affine._upper, affine.A, affine.b,
+            affine._G_ineq, affine._h_ineq,
+            self.ch_start, self.ch_end, self.pre_t, self.pre_R,
+            self.q_idx, self.jkind, self.jaxis, self.post_t, self.post_R,
+            self.c_kind, self.c_f0, self.c_f1, self.c_axis, self.c_rows,
+            self.c_mat, self.c_vec, self.c_tol, self.c_scalar,
+            self._active_all,
+            self._p_buf, self._R_buf, self._frame_done,
+        )
+
+    def batch_edge_satisfied_res_vec(self, q1s, q2s, resolution):
+        a1 = q1s if (isinstance(q1s, np.ndarray) and q1s.dtype == np.float64 and q1s.ndim == 2) else np.asarray(q1s, dtype=np.float64)
+        a2 = q2s if (isinstance(q2s, np.ndarray) and q2s.dtype == np.float64 and q2s.ndim == 2) else np.asarray(q2s, dtype=np.float64)
+        if a1.ndim == 1:
+            a1 = a1.reshape(1, -1)
+        if a2.ndim == 1:
+            a2 = a2.reshape(1, -1)
+        if a1.shape[0] == 0:
+            return np.empty(0, dtype=np.bool_)
+        return _batch_edge_satisfied_res_nb(
+            a1, a2, float(resolution),
+            self.ch_start, self.ch_end, self.pre_t, self.pre_R,
+            self.q_idx, self.jkind, self.jaxis, self.post_t, self.post_R,
+            self.c_kind, self.c_f0, self.c_f1, self.c_axis, self.c_rows,
+            self.c_mat, self.c_vec, self.c_tol, self.c_scalar, self.c_max_angle,
+        )
+
+    def batch_project_backtracking_vec(self, xs_init, system, max_iters=80, damping=1e-6):
+        arr = xs_init if (isinstance(xs_init, np.ndarray) and xs_init.dtype == np.float64 and xs_init.ndim == 2) else np.asarray(xs_init, dtype=np.float64)
+        if arr.ndim == 1:
+            arr = arr.reshape(1, -1)
+        m = arr.shape[0]
+        if m == 0:
+            return np.empty(0, dtype=np.int8), np.empty((0, arr.shape[1]), dtype=np.float64)
+        if not system.consistent:
+            return np.zeros(m, dtype=np.int8), np.empty_like(arr)
+        return _batch_project_backtracking_nb(
+            arr, int(max_iters), float(damping),
+            system.origin, system.Z, system._lower, system._upper,
+            system.A, system.b, system._G_ineq, system._h_ineq,
+            self.ch_start, self.ch_end, self.pre_t, self.pre_R,
+            self.q_idx, self.jkind, self.jaxis, self.post_t, self.post_R,
+            self.c_kind, self.c_f0, self.c_f1, self.c_axis, self.c_rows,
+            self.c_mat, self.c_vec, self.c_tol, self.c_scalar,
+            self.total_rows,
+        )
 
 
 # Backwards-compatible alias
@@ -1302,3 +1544,73 @@ def compile_nonlinear_constraints(env, mode, nonlinear_constraints, backend=None
     if program is None:
         return None
     return compiler(program)
+
+
+_KERNELS_WARM = False
+
+
+def warm_up_kernels():
+    """Compile (or load from numba's cache) every compiled constraint and affine kernel once, on a small synthetic
+    program through the same evaluator methods and array types as real use, so that the first planning call does not
+    pay for it (a cold cache costs ~10 s). Idempotent; cheap when already warm."""
+    global _KERNELS_WARM
+    if _KERNELS_WARM:
+        return
+    from .affine_system import AffineSystem
+    from .core.kinematics import ConstraintSpec
+
+    class _Chains:
+        # two frames on a 3-joint chain (hinge Z, hinge X, prismatic X)
+        def get_kinematic_chain(self, mode, frame):
+            k = 3 if frame == "f1" else 2
+            return KinematicChain(
+                pre_t=np.full((k, 3), 0.1), pre_R=np.tile(np.eye(3), (k, 1, 1)),
+                q_idx=np.arange(k, dtype=np.int64), jkind=np.array([0, 0, 1][:k], dtype=np.int64),
+                jaxis=np.array([2, 0, 0][:k], dtype=np.int64), post_t=np.zeros(3), post_R=np.eye(3))
+
+    class _C:
+        def __init__(self, spec):
+            self._spec = spec
+
+        def compile_spec(self):
+            return self._spec
+
+    e3, z3 = np.eye(3), np.zeros(3)
+    specs = [
+        ConstraintSpec(CK_FRAME_ORI, ("f0",), 3, axis=2, vec=np.array([0.0, 0.0, 1.0]), tol=np.full(3, 0.5)),
+        ConstraintSpec(CK_REL_ORI, ("f0", "f1"), 3, axis=2, vec=np.array([0.0, 0.0, 1.0]), tol=np.full(3, 0.5)),
+        ConstraintSpec(CK_CONE, ("f0",), 1, axis=2, vec=np.array([0.0, 0.0, 1.0]), tol=np.zeros(1), scalar=0.0,
+                       max_angle=1.5),
+        ConstraintSpec(CK_TASK_POS_EQ, ("f0",), 1, mat=e3[2:], vec=np.array([0.2]), tol=np.array([1.0])),
+        ConstraintSpec(CK_TASK_POS_INEQ, ("f0",), 1, mat=e3[:1], vec=np.array([5.0])),
+        ConstraintSpec(CK_REL_POS_EQ, ("f0", "f1"), 3, mat=e3, vec=z3, tol=np.array([2.0])),
+        ConstraintSpec(CK_REL_POS_INEQ, ("f0", "f1"), 1, mat=e3[:1], vec=np.array([5.0])),
+    ]
+    program = pack_constraint_program(_Chains(), None, [_C(s) for s in specs])
+    ev = NumbaConstraintEvaluator(program)
+    limits = np.array([[-3.0] * 3, [3.0] * 3])
+    q1, q2 = np.array([0.1, 0.2, 0.0]), np.array([0.3, -0.1, 0.05])
+    qs_batch = np.vstack((q1, q2))
+    q1s_batch = np.vstack((q1, q2))
+    q2s_batch = np.vstack((q2, q1))
+    for system in (AffineSystem(3, (), (), limits),
+                   AffineSystem(3, [(np.array([[0.0, 0.0, 1.0]]), np.array([0.0]))],
+                                [(np.array([[1.0, 0.0, 0.0]]), np.array([2.0]))], limits)):
+        ev.satisfied_vec(q1)
+        ev.satisfied_with_affine_vec(q1, system)
+        ev.project_backtracking_vec(q2, system, max_iters=3)
+        ev.batch_satisfied_vec(qs_batch)
+        ev.batch_satisfied_with_affine_vec(qs_batch, system)
+        ev.batch_project_backtracking_vec(qs_batch, system, max_iters=3)
+        system.satisfied(q1)
+        system.batch_satisfied(qs_batch)
+        system.project(q2)
+        system.batch_project(qs_batch)
+        if len(system.b):
+            system.with_equality_rhs(system.b.copy())
+    ev.edge_satisfied_res_vec(q1, q2, 0.05)
+    ev.edge_satisfied_vec(q1, q2, 4)
+    ev.batch_edge_satisfied_res_vec(q1s_batch, q2s_batch, 0.05)
+    if hasattr(ev, "edge_levels_vec"):  # (staged edge checks)
+        ev.edge_levels_vec(q1, q2, 0.05, 3)
+    _KERNELS_WARM = True

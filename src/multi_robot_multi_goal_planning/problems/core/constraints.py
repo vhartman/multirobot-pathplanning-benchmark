@@ -692,9 +692,7 @@ class TaskSpacePathConstraint(Constraint):
 
 
     def is_fulfilled(self, q, mode, env):
-        if mode is not None:
-            env.set_to_mode(mode)
-        env.C.setJointState(q.state())
+        _set_env_state(q.state(), mode, env)  # (keeps the env's FK cache consistent)
         frame_pose = env.C.getFrame(self.frame_name).getPose()
 
         _, dist = self._get_closest_point(frame_pose)
@@ -706,9 +704,7 @@ class TaskSpacePathConstraint(Constraint):
             
     # TODO
     def J(self, q, mode, env):
-        if mode is not None:
-            env.set_to_mode(mode)
-        env.C.setJointState(q.state())
+        _set_env_state(q.state(), mode, env)  # (keeps the env's FK cache consistent)
         frame_pose = env.C.getFrame(self.frame_name).getPose()
 
         point, _ = self._get_closest_point(frame_pose)
@@ -717,9 +713,7 @@ class TaskSpacePathConstraint(Constraint):
         return J
 
     def F(self, q, mode, env):
-        if mode is not None:
-            env.set_to_mode(mode)
-        env.C.setJointState(q.state())
+        _set_env_state(q.state(), mode, env)  # (keeps the env's FK cache consistent)
         frame_pose = env.C.getFrame(self.frame_name).getPose()
 
         point, _ = self._get_closest_point(frame_pose)

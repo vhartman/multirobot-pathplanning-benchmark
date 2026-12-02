@@ -51,6 +51,10 @@ class BasePlanner(ABC):
         self.env = env
         self.constraint_provider = ConstraintProvider(env)
         self.check_constraint_support()
+        if self.has_path_constraints:
+            # compile the constraint kernels now, not inside the first (timed) planning call
+            from multi_robot_multi_goal_planning.problems.fast_constraints import warm_up_kernels
+            warm_up_kernels()
 
     def check_constraint_support(self):
         """Reject unsupported path constraints before starting the planner."""

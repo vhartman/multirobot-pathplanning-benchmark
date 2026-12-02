@@ -35,11 +35,17 @@ class CoMotionScene:
         self.frame_index = {name: i for i, name in enumerate(self.frame_names)}
         self.joint_names = definition['joint_names']
         self.robot_names = definition['robot_names']
+        self._robot_index = {name: i for i, name in enumerate(self.robot_names)}
+        self._empty_group = []
         self.shape_frames = np.asarray(definition['shape_frames'], dtype=np.int32)
         self.movable = definition['movable']
         self.actions = definition['actions']
         self.tolerance = float(definition['tolerance'])
         self.kernel = Scene(definition, implementation=implementation)
+        self._state_valid = self.kernel.state_valid
+        self._batch_valid = self.kernel.batch_valid
+        self._edge_valid = self.kernel.edge_valid
+        self._batch_edge_valid = self.kernel.batch_edge_valid
         self._initial = self.kernel.initial()
         self._handle = self._initial
         self._mode = None
@@ -59,8 +65,23 @@ class CoMotionScene:
                     break
             self._frame_joints.setdefault(fidx, []).append((qi, jkind, ax_idx))
         self.native = _ActiveQueries(self)
-        self.last_q = np.asarray(definition['start_q'], dtype=float)
+        self._last_q = np.asarray(definition['start_q'], dtype=np.float64)
+        self._last_q_edge = None
+        self._dim = len(self._last_q)
         self.stats = dict(queries=0, mode_updates=0)
+
+    @property
+    def last_q(self):
+        if self._last_q_edge is not None:
+            start, end, last, n = self._last_q_edge
+            self._last_q = start + (last / (n - 1)) * (end - start)
+            self._last_q_edge = None
+        return self._last_q
+
+    @last_q.setter
+    def last_q(self, value):
+        self._last_q = value
+        self._last_q_edge = None
 
     def __deepcopy__(self, memo):
         import copy
@@ -210,38 +231,70 @@ class CoMotionScene:
         return chain
 
     def valid(self, q=None, mode=None, tolerance=None, *, set_mode=True, robots=None):
-        if set_mode:
+        if set_mode and mode is not self._mode:
             self.set_mode(mode)
-        q = self.last_q if q is None else np.asarray(q.state() if hasattr(q, 'state') else q, dtype=float)
-        group = [] if robots is None else [self.robot_names.index(r) for r in ([robots] if isinstance(robots, str) else robots)]
-        if robots is not None and not group:
-            return True
-        self.last_q = q.copy()
+        if q is None:
+            q_arr = self.last_q
+        else:
+            raw = q.state() if hasattr(q, 'state') else q
+            q_arr = raw if (isinstance(raw, np.ndarray) and raw.dtype == np.float64) else np.asarray(raw, dtype=np.float64)
+        if robots is None:
+            group = self._empty_group
+        else:
+            if isinstance(robots, str):
+                group = [self._robot_index[robots]]
+            else:
+                group = [self._robot_index[r] for r in robots]
+                if not group:
+                    return True
+        self._last_q = q_arr.copy()
+        self._last_q_edge = None
         self.stats['queries'] += 1
-        return self.native.valid(q, self.tolerance if tolerance is None else tolerance, group=group)
+        return self._state_valid(q_arr, self._handle, group, self.tolerance if tolerance is None else tolerance)
 
     def edge_valid(self, start, end, mode, n, begin, limit, endpoints, tolerance=None):
-        self.set_mode(mode)
-        valid, last, checked = self.kernel.edge_valid(
+        if mode is not self._mode:
+            self.set_mode(mode)
+        valid, last, checked = self._edge_valid(
             start, end, self._handle, n, begin, limit, endpoints,
             self.tolerance if tolerance is None else tolerance,
             self.edge_packing, self.edge_early_exit)
         self.stats['queries'] += checked
         if last >= 0:
-            self.last_q = start + (last / (n - 1)) * (end - start)
+            self._last_q_edge = (start, end, last, n)
         return valid
 
     def batch_valid(self, qs, mode=None, tolerance=None):
-        self.set_mode(mode)
-        if not isinstance(qs, np.ndarray):
-            qs = [q.state() if hasattr(q, 'state') else q for q in qs]
-        qs = np.asarray(qs, dtype=float)
-        if qs.size == 0:
-            qs = np.empty((0, len(self.last_q)))
-        if len(qs):
-            self.last_q = qs[-1].copy()
-        self.stats['queries'] += len(qs)
-        return self.native.batch_valid(qs, self.tolerance if tolerance is None else tolerance)
+        if mode is not self._mode:
+            self.set_mode(mode)
+        if isinstance(qs, np.ndarray):
+            arr = qs if qs.dtype == np.float64 else np.asarray(qs, dtype=np.float64)
+        else:
+            arr = np.asarray([q.state() if hasattr(q, 'state') else q for q in qs], dtype=np.float64)
+        if arr.size == 0:
+            arr = np.empty((0, self._dim), dtype=np.float64)
+        elif arr.ndim == 1:
+            arr = arr.reshape(1, -1)
+        if len(arr):
+            self._last_q = arr[-1].copy()
+            self._last_q_edge = None
+        self.stats['queries'] += len(arr)
+        return self._batch_valid(arr, self._handle, self._empty_group, True, self.tolerance if tolerance is None else tolerance)
+
+    def batch_edge_valid(self, starts, ends, mode, counts, *, include_endpoints=False, tolerance=None):
+        if mode is not self._mode:
+            self.set_mode(mode)
+        if len(counts) == 0:
+            return np.empty(0, dtype=bool)
+        s_arr = starts if (isinstance(starts, np.ndarray) and starts.dtype == np.float64) else np.asarray(starts, dtype=np.float64)
+        e_arr = ends if (isinstance(ends, np.ndarray) and ends.dtype == np.float64) else np.asarray(ends, dtype=np.float64)
+        c_arr = counts if (isinstance(counts, np.ndarray) and counts.dtype == np.int32) else np.asarray(counts, dtype=np.int32)
+        return self._batch_edge_valid(
+            s_arr, e_arr, self._handle, c_arr,
+            include_endpoints,
+            self.tolerance if tolerance is None else tolerance,
+            self.edge_packing,
+        )
 
 
 # Compatibility for clients importing the old adapter name.

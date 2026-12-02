@@ -107,6 +107,32 @@ def _with_rhs_nb(pinv, A, rhs):
     return True, consistent, origin
 
 
+@njit(cache=True, boundscheck=False)
+def _batch_affine_satisfied_nb(xs, lower, upper, A, b, G, h, tol):
+    m = xs.shape[0]
+    out = np.empty(m, dtype=np.bool_)
+    for i in range(m):
+        out[i] = _affine_satisfied_nb(xs[i], lower, upper, A, b, G, h, tol)
+    return out
+
+
+@njit(cache=True, boundscheck=False)
+def _batch_affine_project_nb(xs, origin, Z, lower, upper, A, b, G, h, tol, clip_bounds):
+    m = xs.shape[0]
+    d = xs.shape[1]
+    ok_arr = np.empty(m, dtype=np.bool_)
+    out = np.empty((m, d), dtype=np.float64)
+    for i in range(m):
+        ok, cand = _affine_project_nb(
+            xs[i], origin, Z, lower, upper, A, b, G, h, tol, clip_bounds
+        )
+        ok_arr[i] = ok
+        if ok:
+            for j in range(d):
+                out[i, j] = cand[j]
+    return ok_arr, out
+
+
 class AffineSystem:
     """A closed convex set, with a cached equality nullspace decomposition."""
 
@@ -198,6 +224,15 @@ class AffineSystem:
             self._G_ineq, self._h_ineq, float(tolerance),
         )
 
+    def batch_satisfied(self, xs, tolerance=1e-8):
+        arr = xs if (isinstance(xs, np.ndarray) and xs.dtype == np.float64 and xs.ndim == 2) else np.asarray(xs, dtype=np.float64).reshape(-1, self.dimension)
+        if arr.shape[0] == 0:
+            return np.empty(0, dtype=np.bool_)
+        return _batch_affine_satisfied_nb(
+            arr, self._lower, self._upper, self.A, self.b,
+            self._G_ineq, self._h_ineq, float(tolerance),
+        )
+
     def project(self, x):
         """Project onto equalities; reject if inequalities or bounds are violated."""
         if not self.consistent:
@@ -209,6 +244,19 @@ class AffineSystem:
             self.A, self.b, self._G_ineq, self._h_ineq, 1e-8, False,
         )
         return candidate if ok else None
+
+    def batch_project(self, xs):
+        """Project a batch (M, D) onto equalities; returns (ok_mask[M], xs_out[M, D])."""
+        arr = xs if (isinstance(xs, np.ndarray) and xs.dtype == np.float64 and xs.ndim == 2) else np.asarray(xs, dtype=np.float64).reshape(-1, self.dimension)
+        m = arr.shape[0]
+        if m == 0:
+            return np.empty(0, dtype=np.bool_), np.empty((0, self.dimension), dtype=np.float64)
+        if not self.consistent:
+            return np.zeros(m, dtype=np.bool_), np.empty((m, self.dimension), dtype=np.float64)
+        return _batch_affine_project_nb(
+            arr, self.origin, self.Z, self._lower, self._upper,
+            self.A, self.b, self._G_ineq, self._h_ineq, 1e-8, False,
+        )
 
     def project_feasible(self, x):
         """Repair a seed by Euclidean projection onto equalities and inequalities.

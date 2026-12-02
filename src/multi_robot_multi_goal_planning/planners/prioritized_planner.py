@@ -242,6 +242,7 @@ def display_multi_robot_path(env: rai_env, path: MultiRobotPath, blocking=True):
         print(t)
         env.show_config(env.start_pos.from_flat(np.concatenate(poses)), blocking=blocking)
         env.C.setJointState(np.concatenate(poses))
+        env._last_fk_C = None  # direct write: the env's FK cache no longer matches env.C
 
         if not env.is_collision_free(None, None):
             logger.info(f"Collision at time {t}")

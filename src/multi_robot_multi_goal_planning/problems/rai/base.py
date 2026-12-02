@@ -19,7 +19,7 @@ from ..planning_env import (
     DependencyType,
     SafePoseType,
 )
-from ..core.configuration import Configuration, NpConfiguration, config_dist
+from ..core.configuration import Configuration, NpConfiguration, config_dist, compute_linf_dist_1d
 
 from ..planning_env import generate_binary_search_indices
 
@@ -515,12 +515,13 @@ class rai_env(BaseProblem):
             cache = {}
             self._compiled_chain_cache = cache
         key = (id(C), frame_name)
-        if key in cache:
-            return cache[key]
+        hit = cache.get(key)
+        if hit is not None and hit[0] is C:  # (the entry keeps C alive, so its id is not reused for another config)
+            return hit[1]
 
         frame = C.getFrame(frame_name)
         if frame is None:
-            cache[key] = None
+            cache[key] = (C, None)
             return None
 
         jnames = list(C.getJointNames())
@@ -545,10 +546,10 @@ class rai_env(BaseProblem):
                     or info.get("mimic")
                     or info.get("joint_scale", info.get("scale", 1.0)) != 1.0
                 ):
-                    cache[key] = None
+                    cache[key] = (C, None)
                     return None
             elif info.get("mimic"):
-                cache[key] = None
+                cache[key] = (C, None)
                 return None
 
         q_save = np.asarray(C.getJointState(), dtype=np.float64).copy()
@@ -577,7 +578,7 @@ class rai_env(BaseProblem):
                         nm = node.name if len(axes) == 1 else f"{node.name}:{k}"
                         if nm not in jidx:
                             C.setJointState(q_save)
-                            cache[key] = None
+                            cache[key] = (C, None)
                             return None
                         pre_t_list.append(t_acc.copy())
                         pre_R_list.append(R_acc.copy())
@@ -605,11 +606,11 @@ class rai_env(BaseProblem):
         R_chk = np.empty((3, 3), dtype=np.float64)
         _eval_chain_pose(q_save, pre_t, pre_R, q_idx, jkind, jaxis, 0, K, post_t, post_R, p_chk, R_chk)
         if np.max(np.abs(p_rai - p_chk)) > 1e-9 or np.max(np.abs(R_rai - R_chk)) > 1e-9:
-            cache[key] = None
+            cache[key] = (C, None)
             return None
 
         chain = KinematicChain(pre_t, pre_R, q_idx, jkind, jaxis, post_t, post_R)
-        cache[key] = chain
+        cache[key] = (C, chain)
         return chain
 
     def set_joint_state_cached(
@@ -641,6 +642,86 @@ class rai_env(BaseProblem):
     def show(self, blocking: bool = True):
         # self.C.view_close()
         self.C.view(blocking)
+
+    @property
+    def has_fast_batch_collision(self) -> bool:
+        checker = getattr(self, "_collision_checker", None)
+        return checker is not None and hasattr(checker, "batch_valid")
+
+    def batch_is_collision_free(
+        self,
+        qs,
+        mode: Optional[Mode] = None,
+        collision_tolerance: Optional[float] = None,
+    ) -> NDArray:
+        checker = getattr(self, "_collision_checker", None)
+        if checker is not None and hasattr(checker, "batch_valid"):
+            return checker.batch_valid(qs, mode, collision_tolerance)
+        if isinstance(qs, np.ndarray):
+            return np.array(
+                [self.is_collision_free_np(q, mode, collision_tolerance, set_mode=(i == 0))
+                 for i, q in enumerate(qs)],
+                dtype=bool,
+            )
+        return np.array(
+            [self.is_collision_free(q, mode, collision_tolerance) for q in qs],
+            dtype=bool,
+        )
+
+    def batch_is_edge_collision_free(
+        self,
+        edges,
+        *,
+        include_endpoints: bool = False,
+        resolution: float | None = None,
+        tolerance: float | None = None,
+    ) -> NDArray:
+        if not edges:
+            return np.empty(0, dtype=bool)
+        resolution = self.collision_resolution if resolution is None else resolution
+        checker = getattr(self, "_collision_checker", None)
+        if checker is not None and hasattr(checker, "batch_edge_valid"):
+            if not np.isfinite(resolution) or resolution <= 0:
+                raise ValueError("Invalid collision resolution")
+            free = np.empty(len(edges), dtype=bool)
+            dim = checker._dim
+            inv_res = 1.0 / resolution
+            begin = 0
+            while begin < len(edges):
+                mode = edges[begin][2]
+                end = begin + 1
+                while end < len(edges) and edges[end][2] is mode:
+                    end += 1
+                count = end - begin
+                starts = np.empty((count, dim), dtype=np.float64)
+                ends = np.empty((count, dim), dtype=np.float64)
+                counts = np.empty(count, dtype=np.int32)
+                for k, (a_cfg, b_cfg, _) in enumerate(edges[begin:end]):
+                    a = a_cfg.q if type(a_cfg) is NpConfiguration else (a_cfg.state() if hasattr(a_cfg, "state") else np.asarray(a_cfg, dtype=np.float64))
+                    b = b_cfg.q if type(b_cfg) is NpConfiguration else (b_cfg.state() if hasattr(b_cfg, "state") else np.asarray(b_cfg, dtype=np.float64))
+                    starts[k] = a
+                    ends[k] = b
+                    n = int(compute_linf_dist_1d(a, b) * inv_res) + 1
+                    counts[k] = 2 if n < 2 else n
+                free[begin:end] = checker.batch_edge_valid(
+                    starts, ends, mode, counts,
+                    include_endpoints=include_endpoints,
+                    tolerance=tolerance,
+                )
+                begin = end
+            return free
+        return np.array(
+            [
+                self.is_edge_collision_free(
+                    a, b, m,
+                    resolution=resolution,
+                    tolerance=tolerance,
+                    include_endpoints=include_endpoints,
+                )
+                for a, b, m in edges
+            ],
+            dtype=bool,
+        )
 
     def set_collision_backend(self, backend="rai", *, plain_boxes=False):
         """Select RAI, MuJoCo, or CoMotion for collision queries.
