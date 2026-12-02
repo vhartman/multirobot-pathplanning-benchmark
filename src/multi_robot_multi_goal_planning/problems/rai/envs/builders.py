@@ -7335,7 +7335,9 @@ def make_husky_single_arm_box_stacking_env(skip_ik: bool = False):
 
             # print(pen_0, pen_1)
             
-            if pen_0 > -0.001 and pen_1 > -0.001:
+            # getCollisionsTotalPenetration is >= 0: accept only keyframes without penetration in the scene where
+            # the base joints of both arms coincide (the husky body hangs on a1's base joint)
+            if pen_0 < 0.001 and pen_1 < 0.001:
                 return keyframes
 
     k1 = compute_rearrangment("a1_", "obj0", "goal0")
@@ -7553,6 +7555,9 @@ def make_husky_bimanual_box_stacking_env(skip_ik: bool = False):
 
 
         keyframes = solve_komo_problem(komo, 100, c_tmp, False, 3, -1.5)
+        # Both arms' base joints carry the same base pose (the env's equality constraint); KOMO leaves them equal only
+        # up to its tolerance (~1e-7), which the planner's affine check (1e-8) rejects for fully pinned goals.
+        keyframes = [np.concatenate([k[:9], k[:3], k[12:]]) for k in keyframes]
         print(box)
 
         return keyframes
