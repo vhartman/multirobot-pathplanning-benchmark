@@ -56,22 +56,24 @@ def _solve_pose(C, targets, initial, rng, indices=None, attempts=40, exclusions=
     """Solve fixed frame poses, preserving unselected coordinates and checking collisions."""
     initial = np.asarray(initial).copy()
     indices = np.arange(len(initial)) if indices is None else np.asarray(indices)
-    C.getJointState()
-    lo, hi = C.getJointLimits()[:, indices]
+    work = ry.Config()
+    work.addConfigurationCopy(C)
+    work.getJointState()
+    lo, hi = work.getJointLimits()[:, indices]
     target_names = []
     for i, (frame, pose) in enumerate(targets):
         name = f"keyframe_target_{i}"
-        target = C.getFrame(name, False)
+        target = work.getFrame(name, False)
         if target is None:
-            target = C.addFrame(name)
+            target = work.addFrame(name)
         target.setPosition(pose[:3]).setQuaternion(pose[3:])
         target_names.append((frame, name))
 
     def evaluate(x, jac=False):
         q = initial.copy()
         q[indices] = x
-        C.setJointState(q)
-        values = [C.eval(ry.FS.poseDiff, pair) for pair in target_names]
+        work.setJointState(q)
+        values = [work.eval(ry.FS.poseDiff, pair) for pair in target_names]
         if jac:
             return np.vstack([J[:, indices] for _, J in values])
         return np.concatenate([y for y, _ in values])
@@ -94,9 +96,11 @@ def _solve_pose(C, targets, initial, rng, indices=None, attempts=40, exclusions=
         if error > 1e-6:
             continue
         evaluate(fit.x)
-        bad = _collisions(C, exclusions)
+        bad = _collisions(work, exclusions)
         if not bad:
-            return C.getJointState().copy()
+            q_sol = work.getJointState().copy()
+            C.setJointState(q_sol)
+            return q_sol
     raise RuntimeError(
         f"No collision-free keyframe for {[f for f, _ in targets]}: residual={error:.3g}, collisions={bad}"
     )
@@ -191,7 +195,7 @@ def _single_transfer(C, operation, previous, robots, grippers, indices, rng):
     return _reparent(C, obj, "table"), tasks, place.copy()
 
 
-def _build_cabinet_scene(opening_degrees=65.0, keyframe_seed=31):
+def _build_cabinet_scene(opening_degrees=65.0, keyframe_seed=31, skip_ik=False):
     """Construct the cabinet, arm a1, passive hinge, and continuous open/close keyframes."""
     if not 5.0 <= opening_degrees <= 85.0:
         raise ValueError("opening_degrees must lie between 5 and 85")
@@ -251,6 +255,8 @@ def _build_cabinet_scene(opening_degrees=65.0, keyframe_seed=31):
     home = C.getJointState().copy()
     names = C.getJointNames()
     hinge = names.index("a1_door_hinge")
+    if skip_ik:
+        return C, home, hinge, None, None, None, exclusions
     arm_indices = [i for i in range(len(home)) if i != hinge]
     rng = np.random.default_rng(keyframe_seed)
     lower, upper = C.getJointLimits()
@@ -302,10 +308,17 @@ class UR5Cabinet(SequenceMixin, rai_env):
     constraint during opening. The door is never reparented to the gripper.
     """
 
-    def __init__(self, opening_degrees=65.0, keyframe_seed=31):
+    def __init__(self, opening_degrees=65.0, keyframe_seed=31, skip_ik=False):
         C, home, hinge, pick, opened, closure, exclusions = _build_cabinet_scene(
-            opening_degrees, keyframe_seed
+            opening_degrees, keyframe_seed, skip_ik=skip_ik
         )
+        if skip_ik:
+            self.C, self.robots = C, ["a1"]
+            self.collision_exclusions = exclusions
+            rai_env.__init__(self)
+            self.tasks = []
+            self.constraints = []
+            return
         terminal = home.copy()
         terminal[hinge] = opened[hinge]
         C.setJointState(terminal)
@@ -356,11 +369,11 @@ class UR5CabinetStocking(SequenceMixin, rai_env):
     is held fixed by an affine equality.
     """
 
-    def __init__(self, num_objects=2, opening_degrees=65.0, keyframe_seed=31):
+    def __init__(self, num_objects=2, opening_degrees=65.0, keyframe_seed=31, skip_ik=False):
         if num_objects not in (1, 2):
             raise ValueError("num_objects must be 1 or 2")
         C, home_a1, hinge, handle_closed_a1, opened_a1, closure, exclusions = (
-            _build_cabinet_scene(opening_degrees, keyframe_seed)
+            _build_cabinet_scene(opening_degrees, keyframe_seed, skip_ik=skip_ik)
         )
         gripper = _arm(C, 2, [0.68, -0.20, 0.90], [0, 0, 0, 1])
         _box(
@@ -375,18 +388,6 @@ class UR5CabinetStocking(SequenceMixin, rai_env):
         a1_indices = np.array([i for i, n in enumerate(names) if n.startswith("a1_")])
         a2_indices = np.array([i for i, n in enumerate(names) if n.startswith("a2_")])
         hinge = names.index("a1_door_hinge")
-        opened = home.copy()
-        opened[a1_indices] = opened_a1
-        handle_closed = home.copy()
-        handle_closed[a1_indices] = handle_closed_a1
-        row = np.zeros((1, len(home)))
-        row[0, hinge] = 1.0
-        keep_open = AffineConfigurationSpaceEqualityConstraint(
-            row, np.array([opened[hinge]]), 1e-8
-        )
-        keep_closed = AffineConfigurationSpaceEqualityConstraint(
-            row, np.array([0.0]), 1e-8
-        )
         _box(
             C,
             "supply_table",
@@ -426,6 +427,25 @@ class UR5CabinetStocking(SequenceMixin, rai_env):
                 frozenset((obj + "_handle", f"a2_ur_finger{j}")) for j in (1, 2)
             )
         initial = _copy_scene(C)
+        if skip_ik:
+            self.C, self.robots = initial, ["a1", "a2"]
+            self.collision_exclusions = exclusions
+            rai_env.__init__(self)
+            self.tasks = []
+            self.constraints = []
+            return
+        opened = home.copy()
+        opened[a1_indices] = opened_a1
+        handle_closed = home.copy()
+        handle_closed[a1_indices] = handle_closed_a1
+        row = np.zeros((1, len(home)))
+        row[0, hinge] = 1.0
+        keep_open = AffineConfigurationSpaceEqualityConstraint(
+            row, np.array([opened[hinge]]), 1e-8
+        )
+        keep_closed = AffineConfigurationSpaceEqualityConstraint(
+            row, np.array([0.0]), 1e-8
+        )
         rng = np.random.default_rng(keyframe_seed)
         robots = ["a1", "a2"]
         tasks = [
@@ -563,6 +583,7 @@ class UR5ThreeArmPanel(SequenceMixin, rai_env):
         keyframe_seed=31,
         mixed_tasks=False,
         three_arm_place=False,
+        skip_ik=False,
     ):
         if num_panels not in (1, 2, 3):
             raise ValueError("num_panels must be 1, 2 or 3")
@@ -649,6 +670,12 @@ class UR5ThreeArmPanel(SequenceMixin, rai_env):
         home = C.getJointState().copy()
         previous = home.copy()
         robots = ["a1", "a2", "a3"]
+        if skip_ik:
+            self.C, self.robots = initial, robots
+            rai_env.__init__(self)
+            self.tasks = []
+            self.constraints = []
+            return
         names = C.getJointNames()
         indices = [
             np.array([j for j, n in enumerate(names) if n.startswith(r + "_")])
@@ -832,6 +859,7 @@ class CarrierTwoObjects(SequenceMixin, rai_env):
         keyframe_seed=31,
         sorting=False,
         sharp_boxes=False,
+        skip_ik=False,
     ):
         from .builders import make_carrier_openarm_scene, shared_carrier_matrix
 
@@ -909,6 +937,12 @@ class CarrierTwoObjects(SequenceMixin, rai_env):
         home = C.getJointState().copy()
         previous = home.copy()
         robots = ["a1", "a2"]
+        if skip_ik:
+            self.C, self.robots = initial, robots
+            rai_env.__init__(self)
+            self.tasks = []
+            self.constraints = []
+            return
         grippers = [r + "_gripper_center" for r in robots]
         names = list(C.getJointNames())
         indices = [
@@ -1132,6 +1166,7 @@ class UR5PanelProcessing(SequenceMixin, rai_env):
         keyframe_seed=31,
         batch=False,
         grasp_yaw=None,
+        skip_ik=False,
     ):
         if num_panels not in (1, 2, 3, 4):
             raise ValueError("num_panels must be between 1 and 4")
@@ -1190,6 +1225,12 @@ class UR5PanelProcessing(SequenceMixin, rai_env):
         home = C.getJointState().copy()
         previous = home.copy()
         robots = ["a1", "a2"]
+        if skip_ik:
+            self.C, self.robots = initial, robots
+            rai_env.__init__(self)
+            self.tasks = []
+            self.constraints = []
+            return
         names = C.getJointNames()
         indices = [
             np.array([j for j, n in enumerate(names) if n.startswith(r + "_")])

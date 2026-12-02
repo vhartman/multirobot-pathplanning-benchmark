@@ -25,6 +25,7 @@ class WorkspaceLength(MotionCost):
     resolution: float = 0.05
     cache_size: int = 4096
     batch_positions: Callable | None = None
+    frame_names: tuple[str, ...] | None = None
     _cache: OrderedDict = field(default_factory=OrderedDict, init=False, repr=False, compare=False)
 
     def __post_init__(self):
@@ -97,4 +98,4 @@ def workspace_cost(env, frame_names, **kwargs):
     provider = getattr(env, "frame_positions", None)
     if provider is None:
         raise ValueError("This environment does not provide workspace frame positions")
-    return WorkspaceLength(provider(frame_names), **kwargs)
+    return WorkspaceLength(provider(frame_names), frame_names=tuple(frame_names), **kwargs)

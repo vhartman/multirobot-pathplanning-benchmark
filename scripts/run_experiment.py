@@ -487,20 +487,71 @@ def main():
         default=2,
         help="Number of processes to run in parallel. (default: 2)",
     )
+    parser.add_argument(
+        "--snapshot",
+        type=str,
+        default=None,
+        help="Path to a frozen problem snapshot JSON (overrides config['snapshot'])",
+    )
+    parser.add_argument(
+        "--require-snapshot",
+        action="store_true",
+        help="Fail unless a frozen problem snapshot JSON is provided",
+    )
+    parser.add_argument(
+        "--allow-scene-drift",
+        action="store_true",
+        help="Warn instead of failing when a snapshot's scene fingerprint changed",
+    )
 
     args = parser.parse_args()
     config = load_experiment_config(args.filepath)
 
-    # make sure that the environment is initializaed correctly
+    from multi_robot_multi_goal_planning.problems.serialization import (
+        collect_provenance,
+        save_snapshot,
+    )
+
+    snapshot_path = args.snapshot or config.get("snapshot")
+    env_spec = config["environment"]
+    if snapshot_path is None and isinstance(env_spec, str) and env_spec.endswith(".json"):
+        snapshot_path = env_spec
+
+    require_snapshot = args.require_snapshot or bool(config.get("require_snapshot", False))
+    if require_snapshot and snapshot_path is None:
+        raise ValueError(
+            "A frozen problem snapshot is required (--require-snapshot / require_snapshot=true). "
+            "Pass --snapshot <path.json> or set 'snapshot' in the experiment config."
+        )
+
+    allow_drift = args.allow_scene_drift or bool(config.get("allow_scene_drift", False))
+    target_backend = config.get("backend")
+
+    if snapshot_path is not None:
+        env = get_env_by_name(
+            snapshot_path,
+            backend=target_backend,
+            allow_scene_drift=allow_drift,
+        )
+        repro_source = f"snapshot ({snapshot_path})"
+    else:
+        instance_seed = int(config.get("instance_seed", 0))
+        env_kwargs = dict(config.get("env_kwargs", {}))
+        env = get_env_by_name(
+            env_spec,
+            instance_seed=instance_seed,
+            backend=target_backend,
+            **env_kwargs,
+        )
+        env.cost_reduction = config["cost_reduction"]
+        env.cost_metric = config["per_agent_cost"]
+        if "motion_cost" in config:
+            from multi_robot_multi_goal_planning.problems.costs import make_cost
+            env.cost = make_cost(env, config["motion_cost"])
+        repro_source = "live (auto-saved to problem_snapshot.json)"
+
     np.random.seed(config["seed"])
     random.seed(config["seed"])
-
-    env = get_env_by_name(config["environment"])
-    env.cost_reduction = config["cost_reduction"]
-    env.cost_metric = config["per_agent_cost"]
-    if "motion_cost" in config:
-        from multi_robot_multi_goal_planning.problems.costs import make_cost
-        env.cost = make_cost(env, config["motion_cost"])
 
     if False:
         env.show()
@@ -518,15 +569,37 @@ def main():
 
     timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
 
+    env_label = getattr(env, "_registry_name", None) or os.path.splitext(os.path.basename(str(env_spec)))[0]
     # convention: alsways use "/" as trailing character
     experiment_folder = (
-        f"./out/{timestamp}_{config['experiment_name']}_{config['environment']}/"
+        f"./out/{timestamp}_{config['experiment_name']}_{env_label}/"
     )
 
     if not os.path.isdir(experiment_folder):
         os.makedirs(experiment_folder)
 
     export_config(experiment_folder, config)
+
+    auto_snapshot_path = os.path.join(experiment_folder, "problem_snapshot.json")
+    try:
+        save_snapshot(env, auto_snapshot_path)
+    except Exception as exc:
+        print(f"Warning: could not auto-save problem_snapshot.json: {exc}")
+        auto_snapshot_path = None
+
+    provenance = collect_provenance(
+        env=env,
+        snapshot_path=snapshot_path or auto_snapshot_path,
+        extra={
+            "source": repro_source,
+            "experiment_name": config.get("experiment_name"),
+            "planner_seed_base": config.get("seed"),
+            "num_runs": config.get("num_runs"),
+            "max_planning_time": config.get("max_planning_time"),
+        },
+    )
+    with open(os.path.join(experiment_folder, "provenance.json"), "w") as pf:
+        json.dump(provenance, pf, indent=2)
 
     if args.parallel_execution:
         all_experiment_data = run_experiment_in_parallel(

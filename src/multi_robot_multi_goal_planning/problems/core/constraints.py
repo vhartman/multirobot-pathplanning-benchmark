@@ -103,6 +103,19 @@ class Constraint(ABC):
         """
         pass
 
+    def to_dict(self) -> Dict[str, Any]:
+        """Serialize constraint parameters to a JSON-compatible dictionary."""
+        raise NotImplementedError(
+            f"Constraint type {type(self).__name__!r} does not implement to_dict()"
+        )
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "Constraint":
+        """Reconstruct a constraint from a dictionary produced by to_dict()."""
+        raise NotImplementedError(
+            f"Constraint type {cls.__name__!r} does not implement from_dict()"
+        )
+
     def compile_spec(self) -> Optional[ConstraintSpec]:
         """Optional backend-agnostic IR descriptor for compiled constraint evaluators."""
         return None
@@ -866,3 +879,208 @@ class FrameAxisConeConstraint(Constraint):
 
     def is_fulfilled(self, q, mode, env):
         return self.residual_is_fulfilled(self.G(q.state(), mode, env))
+
+
+def _scalar_or_list(value):
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    if isinstance(value, (list, tuple)):
+        return [float(x) for x in value]
+    return float(value)
+
+
+def _from_scalar_or_array(value):
+    if isinstance(value, (list, tuple)):
+        return np.asarray(value, dtype=float)
+    return float(value)
+
+
+def _attach_constraint_serialization():
+    AffineTaskSpaceEqualityConstraint.to_dict = lambda self: {
+        "frame_name": self.frame_name,
+        "projection_matrix": self.mat.tolist(),
+        "pose": self.constraint_pose.tolist(),
+        "eps": _scalar_or_list(self.eps),
+    }
+    AffineTaskSpaceEqualityConstraint.from_dict = classmethod(
+        lambda cls, d: cls(
+            d["frame_name"],
+            np.asarray(d["projection_matrix"], dtype=float),
+            np.asarray(d["pose"], dtype=float),
+            _from_scalar_or_array(d.get("eps", 1e-3)),
+        )
+    )
+
+    AffineTaskSpaceInequalityConstraint.to_dict = lambda self: {
+        "frame_name": self.frame_name,
+        "projection_matrix": self.mat.tolist(),
+        "pose": self.constraint_pose.tolist(),
+    }
+    AffineTaskSpaceInequalityConstraint.from_dict = classmethod(
+        lambda cls, d: cls(
+            d["frame_name"],
+            np.asarray(d["projection_matrix"], dtype=float),
+            np.asarray(d["pose"], dtype=float),
+        )
+    )
+
+    RelativeAffineTaskSpaceEqualityConstraint.to_dict = lambda self: {
+        "frame_names": list(self.frames),
+        "mat": self.mat.tolist(),
+        "rel_pose": self.desired_relative_pose.tolist(),
+        "eps": _scalar_or_list(self.eps),
+    }
+    RelativeAffineTaskSpaceEqualityConstraint.from_dict = classmethod(
+        lambda cls, d: cls(
+            list(d["frame_names"]),
+            np.asarray(d["mat"], dtype=float),
+            np.asarray(d["rel_pose"], dtype=float),
+            _from_scalar_or_array(d.get("eps", 1e-3)),
+        )
+    )
+
+    RelativeAffineTaskSpaceInequalityConstraint.to_dict = lambda self: {
+        "frame_names": list(self.frames),
+        "mat": self.mat.tolist(),
+        "rel_pose": self.desired_relative_pose.tolist(),
+    }
+    RelativeAffineTaskSpaceInequalityConstraint.from_dict = classmethod(
+        lambda cls, d: cls(
+            list(d["frame_names"]),
+            np.asarray(d["mat"], dtype=float),
+            np.asarray(d["rel_pose"], dtype=float),
+        )
+    )
+
+    AffineConfigurationSpaceEqualityConstraint.to_dict = lambda self: {
+        "projection_matrix": self.mat.tolist(),
+        "pose": self.constraint_pose.tolist(),
+        "eps": _scalar_or_list(self.eps),
+    }
+    AffineConfigurationSpaceEqualityConstraint.from_dict = classmethod(
+        lambda cls, d: cls(
+            np.asarray(d["projection_matrix"], dtype=float),
+            np.asarray(d["pose"], dtype=float),
+            _from_scalar_or_array(d.get("eps", 1e-3)),
+        )
+    )
+
+    AffineConfigurationSpaceInequalityConstraint.to_dict = lambda self: {
+        "projection_matrix": self.mat.tolist(),
+        "pose": self.constraint_pose.tolist(),
+        "eps": _scalar_or_list(self.eps),
+    }
+    AffineConfigurationSpaceInequalityConstraint.from_dict = classmethod(
+        lambda cls, d: cls(
+            np.asarray(d["projection_matrix"], dtype=float),
+            np.asarray(d["pose"], dtype=float),
+            _from_scalar_or_array(d.get("eps", 1e-9)),
+        )
+    )
+
+    AffineRelativeFrameOrientationConstraint.to_dict = lambda self: {
+        "frame_names": list(self.frame_names),
+        "vector": self.vector,
+        "desired_orientation_vector": self.desired_orientation_vector.tolist(),
+        "epsilon": _scalar_or_list(self.epsilon),
+    }
+    AffineRelativeFrameOrientationConstraint.from_dict = classmethod(
+        lambda cls, d: cls(
+            list(d["frame_names"]),
+            d["vector"],
+            np.asarray(d["desired_orientation_vector"], dtype=float),
+            _from_scalar_or_array(d["epsilon"]),
+        )
+    )
+
+    AffineFrameOrientationConstraint.to_dict = lambda self: {
+        "frame_name": self.frame_name,
+        "vector": self.vector,
+        "desired_orientation_vector": self.desired_orientation_vector.tolist(),
+        "epsilon": _scalar_or_list(self.epsilon),
+    }
+    AffineFrameOrientationConstraint.from_dict = classmethod(
+        lambda cls, d: cls(
+            d["frame_name"],
+            d["vector"],
+            np.asarray(d["desired_orientation_vector"], dtype=float),
+            _from_scalar_or_array(d["epsilon"]),
+        )
+    )
+
+    TaskSpacePathConstraint.to_dict = lambda self: {
+        "frame_name": self.frame_name,
+        "path": [np.asarray(p, dtype=float).tolist() for p in self.path],
+        "mat": np.asarray(self.mat, dtype=float).tolist(),
+        "epsilon": _scalar_or_list(self.epsilon),
+    }
+    TaskSpacePathConstraint.from_dict = classmethod(
+        lambda cls, d: cls(
+            d["frame_name"],
+            [np.asarray(p, dtype=float) for p in d["path"]],
+            np.asarray(d["mat"], dtype=float),
+            _from_scalar_or_array(d["epsilon"]),
+        )
+    )
+
+    ConfigurationSpacePathConstraint.to_dict = lambda self: {
+        "path": [np.asarray(p, dtype=float).tolist() for p in self.path],
+        "mat": np.asarray(self.mat, dtype=float).tolist(),
+        "epsilon": _scalar_or_list(self.epsilon),
+    }
+    ConfigurationSpacePathConstraint.from_dict = classmethod(
+        lambda cls, d: cls(
+            [np.asarray(p, dtype=float) for p in d["path"]],
+            np.asarray(d["mat"], dtype=float),
+            _from_scalar_or_array(d["epsilon"]),
+        )
+    )
+
+    FrameAxisConeConstraint.to_dict = lambda self: {
+        "frame_name": self.frame_name,
+        "axis": self.axis,
+        "direction": self.direction.tolist(),
+        "max_angle": float(self.max_angle),
+        "eps": float(self.eps),
+    }
+    FrameAxisConeConstraint.from_dict = classmethod(
+        lambda cls, d: cls(
+            d["frame_name"],
+            d["axis"],
+            np.asarray(d["direction"], dtype=float),
+            float(d["max_angle"]),
+            float(d.get("eps", 1e-8)),
+        )
+    )
+
+
+_attach_constraint_serialization()
+
+CONSTRAINT_REGISTRY: Dict[str, type[Constraint]] = {
+    "AffineTaskSpaceEqualityConstraint": AffineTaskSpaceEqualityConstraint,
+    "AffineTaskSpaceInequalityConstraint": AffineTaskSpaceInequalityConstraint,
+    "RelativeAffineTaskSpaceEqualityConstraint": RelativeAffineTaskSpaceEqualityConstraint,
+    "RelativeAffineTaskSpaceInequalityConstraint": RelativeAffineTaskSpaceInequalityConstraint,
+    "AffineConfigurationSpaceEqualityConstraint": AffineConfigurationSpaceEqualityConstraint,
+    "AffineConfigurationSpaceInequalityConstraint": AffineConfigurationSpaceInequalityConstraint,
+    "AffineRelativeFrameOrientationConstraint": AffineRelativeFrameOrientationConstraint,
+    "AffineFrameOrientationConstraint": AffineFrameOrientationConstraint,
+    "TaskSpacePathConstraint": TaskSpacePathConstraint,
+    "ConfigurationSpacePathConstraint": ConfigurationSpacePathConstraint,
+    "FrameAxisConeConstraint": FrameAxisConeConstraint,
+}
+
+
+def serialize_constraint(constraint: Constraint) -> Dict[str, Any]:
+    name = type(constraint).__name__
+    if name not in CONSTRAINT_REGISTRY:
+        raise TypeError(f"Constraint type {name!r} is not serializable")
+    return {"type": name, "data": constraint.to_dict()}
+
+
+def deserialize_constraint(payload: Dict[str, Any]) -> Constraint:
+    name = payload["type"]
+    if name not in CONSTRAINT_REGISTRY:
+        raise ValueError(f"Unsupported constraint type: {name!r}")
+    return CONSTRAINT_REGISTRY[name].from_dict(payload["data"])
+

@@ -56,11 +56,17 @@ from ...core.registry import register
 class AffinePickPlace(SequenceMixin, rai_env):
     """Linear operating envelopes with ordinary collision-checked manipulation."""
     def __init__(self, kind='rail', num_robots=3, corridor_width=.24, objects_per_robot=4,
-                 rail_length=None, compact=False, corridor_shape='rectangle',maximum_spacing=None):
+                 rail_length=None, compact=False, corridor_shape='rectangle',maximum_spacing=None,
+                 skip_ik: bool = False):
         self.C,self.robots,keyframes,self.affine_scene = rai_config.make_affine_pick_place_env(
-            kind,num_robots,corridor_width,objects_per_robot,rail_length,compact,corridor_shape)
+            kind,num_robots,corridor_width,objects_per_robot,rail_length,compact,corridor_shape,
+            skip_ik=skip_ik)
         self.affine_scene['maximum_spacing']=maximum_spacing
         rai_env.__init__(self)
+        if skip_ik:
+            self.tasks = []
+            self.constraints = []
+            return
         self.manipulating_env=True
         n=len(self.start_pos.state())
         G=[];h=[]
@@ -225,11 +231,17 @@ class rai_two_dim_env_relative_pose_constraint(SequenceMixin, rai_env):
     ("rai.grasping_with_obstacle", {'obstacle': True}),
 ])
 class rai_two_arm_grasping(SequenceMixin, rai_env):
-    def __init__(self, obstacle=False):
-        self.C, self.robots, keyframes = rai_config.make_bimanual_grasping_env(obstacle)
+    def __init__(self, obstacle=False, skip_ik: bool = False):
+        self.C, self.robots, keyframes = rai_config.make_bimanual_grasping_env(
+            obstacle, skip_ik=skip_ik
+        )
         # self.C.view(True)
 
         rai_env.__init__(self)
+        if skip_ik:
+            self.tasks = []
+            self.constraints = []
+            return
 
         pick_pose = keyframes[0]
         place_pose = keyframes[-1]
@@ -304,11 +316,17 @@ class rai_two_arm_grasping(SequenceMixin, rai_env):
 
 @register("rai.four_arm_stacking")
 class rai_four_arm_stacking(SequenceMixin, rai_env):
-    def __init__(self):
-        self.C, self.robots, sequence, keyframes = rai_config.make_four_arm_stacking()
+    def __init__(self, skip_ik: bool = False):
+        self.C, self.robots, sequence, keyframes = rai_config.make_four_arm_stacking(
+            skip_ik=skip_ik
+        )
         # self.C.view(True)
 
         rai_env.__init__(self)
+        if skip_ik:
+            self.tasks = []
+            self.constraints = []
+            return
 
         home_pose = self.C.getJointState()
         self.manipulating_env = True
@@ -413,12 +431,16 @@ class rai_four_arm_stacking(SequenceMixin, rai_env):
     ("rai.constrained_box_stacking_one_robot", {"num_robots": 1, "num_boxes": 2}),
 ])
 class rai_ur10_arm_box_stack_constrained_env(SequenceMixin, rai_env):
-    def __init__(self, num_robots=4, num_boxes: int = 8):
+    def __init__(self, num_robots=4, num_boxes: int = 8, skip_ik: bool = False):
         self.C, keyframes, self.robots = rai_config.make_box_stacking_env(
-            num_robots, num_boxes
+            num_robots, num_boxes, skip_ik=skip_ik
         )
 
         rai_env.__init__(self)
+        if skip_ik:
+            self.tasks = []
+            self.constraints = []
+            return
 
         self.manipulating_env = True
 
@@ -452,11 +474,15 @@ class rai_ur10_arm_box_stack_constrained_env(SequenceMixin, rai_env):
 
 @register("rai.husky_reach")
 class rai_husky_reach(SequenceMixin, rai_env):
-    def __init__(self):
-        self.C, kl, kr = rai_config.make_goto_husky_env()
+    def __init__(self, skip_ik: bool = False):
+        self.C, kl, kr = rai_config.make_goto_husky_env(skip_ik=skip_ik)
 
         self.robots = ["a1", "a2"]
         rai_env.__init__(self)
+        if skip_ik:
+            self.tasks = []
+            self.constraints = []
+            return
         self.manipulating_env = True
 
         home_pose = self.C.getJointState()
@@ -512,11 +538,17 @@ class rai_husky_reach(SequenceMixin, rai_env):
 
 @register("rai.husky_single_arm_stacking")
 class rai_single_arm_husky_stacking(SequenceMixin, rai_env):
-    def __init__(self):
-        self.C, [k1, k2, k3, k4] = rai_config.make_husky_single_arm_box_stacking_env()
+    def __init__(self, skip_ik: bool = False):
+        self.C, [k1, k2, k3, k4] = rai_config.make_husky_single_arm_box_stacking_env(
+            skip_ik=skip_ik
+        )
 
         self.robots = ["a1", "a2"]
         rai_env.__init__(self)
+        if skip_ik:
+            self.tasks = []
+            self.constraints = []
+            return
         self.manipulating_env = True
 
         home_pose = self.C.getJointState()
@@ -612,11 +644,17 @@ class rai_single_arm_husky_stacking(SequenceMixin, rai_env):
 
 @register("rai.husky_bimanual_stacking")
 class rai_bimanual_husky_stacking(SequenceMixin, rai_env):
-    def __init__(self):
-        self.C, [k1, k2, k3, k4] = rai_config.make_husky_bimanual_box_stacking_env()
+    def __init__(self, skip_ik: bool = False):
+        self.C, [k1, k2, k3, k4] = rai_config.make_husky_bimanual_box_stacking_env(
+            skip_ik=skip_ik
+        )
 
         self.robots = ["a1", "a2"]
         rai_env.__init__(self)
+        if skip_ik:
+            self.tasks = []
+            self.constraints = []
+            return
         self.manipulating_env = True
 
         home_pose = self.C.getJointState()
@@ -784,11 +822,15 @@ class rai_linked_2d_puzzle(SequenceMixin, rai_env):
 
 @register("rai.half_rfl")
 class rai_rfl_two_only(SequenceMixin, rai_env):
-    def __init__(self):
-        self.C, [k1, k2, k3, k4] = rai_config.make_two_arms_on_a_gantry()
+    def __init__(self, skip_ik: bool = False):
+        self.C, [k1, k2, k3, k4] = rai_config.make_two_arms_on_a_gantry(skip_ik=skip_ik)
         
         self.robots = ["a1", "a2"]
         rai_env.__init__(self)
+        if skip_ik:
+            self.tasks = []
+            self.constraints = []
+            return
         self.manipulating_env = True
 
         home_pose = self.C.getJointState()
@@ -889,16 +931,28 @@ class rai_rfl_two_only(SequenceMixin, rai_env):
     ("rai.rfl_upright_eight_obj", {"orientation_constraint": True, "num_objs": 8}),
 ])
 class rai_rfl(SequenceMixin, rai_env):
-    def __init__(self, orientation_constraint=False, num_objs=4, interleave=True, sharp_boxes=False):
+    def __init__(
+        self,
+        orientation_constraint=False,
+        num_objs=4,
+        interleave=True,
+        sharp_boxes=False,
+        skip_ik: bool = False,
+    ):
         if num_objs not in (1, 2, 3, 4, 8):
             raise ValueError("num_objs must be 1, 2, 3, 4, or 8")
         self.C, keyframes = rai_config.make_four_arms_on_a_gantry(
-            sharp_boxes=sharp_boxes, num_boxes=8 if num_objs == 8 else 4
+            sharp_boxes=sharp_boxes,
+            num_boxes=8 if num_objs == 8 else 4,
+            skip_ik=skip_ik,
         )
-        k1, k2, k3, k4 = keyframes[:4]
-
         self.robots = ["a1", "a2", "a3", "a4"]
         rai_env.__init__(self)
+        if skip_ik:
+            self.tasks = []
+            self.constraints = []
+            return
+        k1, k2, k3, k4 = keyframes[:4]
         self.manipulating_env = True
 
         home_pose = self.C.getJointState()
@@ -1073,12 +1127,18 @@ class rai_rfl(SequenceMixin, rai_env):
 
 @register("rai.arm_ee_pose")
 class rai_hold_glass_upright(SequenceMixin, rai_env):
-    def __init__(self):
-        self.C, [r1_keyframes, r2_keyframes] = rai_config.make_ur10_arm_orientation_env()
+    def __init__(self, skip_ik: bool = False):
+        self.C, [r1_keyframes, r2_keyframes] = rai_config.make_ur10_arm_orientation_env(
+            skip_ik=skip_ik
+        )
         # self.C.view(True)
 
         self.robots = ["a1", "a2"]
         rai_env.__init__(self)
+        if skip_ik:
+            self.tasks = []
+            self.constraints = []
+            return
         self.manipulating_env = True
 
         home_pose = self.C.getJointState()
@@ -1141,11 +1201,23 @@ class rai_hold_glass_upright(SequenceMixin, rai_env):
     ("rai.single_stick", {"stick_upright": False}),
 ])
 class rai_keep_single_stick_on_ground(SequenceMixin, rai_env):
-    def __init__(self, stick_upright=True, ineq_orientation_constraint=False, clutter=False):
-        self.C, keyframes = rai_config.make_single_arm_stick_env(clutter=clutter)
-        
+    def __init__(
+        self,
+        stick_upright=True,
+        ineq_orientation_constraint=False,
+        clutter=False,
+        skip_ik: bool = False,
+    ):
+        self.C, keyframes = rai_config.make_single_arm_stick_env(
+            clutter=clutter, skip_ik=skip_ik
+        )
+
         self.robots = ["a1"]
         rai_env.__init__(self)
+        if skip_ik:
+            self.tasks = []
+            self.constraints = []
+            return
 
         home_pose = self.C.getJointState()
 
@@ -1201,20 +1273,35 @@ class rai_keep_single_stick_on_ground(SequenceMixin, rai_env):
     ("rai.dual_stick_maze_long", {"maze": True, "num_waypoints": 4}),
 ])
 class rai_keep_dual_stick_on_ground(SequenceMixin, rai_env):
-    def __init__(self, stick_upright=True, ineq_orientation_constraint=False, clutter=False,
-                 num_waypoints=2, clutter_seed=None, maze=False):
+    def __init__(
+        self,
+        stick_upright=True,
+        ineq_orientation_constraint=False,
+        clutter=False,
+        num_waypoints=2,
+        clutter_seed=None,
+        maze=False,
+        skip_ik: bool = False,
+    ):
         if maze:
             self.C, r1_keyframes, r2_keyframes = rai_config.make_dual_arm_stick_maze_env(
-                num_waypoints=num_waypoints
+                num_waypoints=num_waypoints, skip_ik=skip_ik
             )
         else:
             self.C, r1_keyframes, r2_keyframes = rai_config.make_dual_arm_stick_env(
-                clutter=clutter, num_waypoints=num_waypoints, clutter_seed=clutter_seed
+                clutter=clutter,
+                num_waypoints=num_waypoints,
+                clutter_seed=clutter_seed,
+                skip_ik=skip_ik,
             )
         # self.C.view(True)
 
         self.robots = ["a1", "a2"]
         rai_env.__init__(self)
+        if skip_ik:
+            self.tasks = []
+            self.constraints = []
+            return
 
         home_pose = self.C.getJointState()
 
@@ -1267,11 +1354,17 @@ class rai_bimanual_printing(SequenceMixin, rai_env):
 # TODO: also add orientation constraints
 @register("rai.stacking_with_holding")
 class rai_stacking_with_holding(SequenceMixin, rai_env):
-    def __init__(self):
-        self.C, [r1_keyframes, r2_keyframes] = rai_config.make_stacking_with_holding_env()
+    def __init__(self, skip_ik: bool = False):
+        self.C, [r1_keyframes, r2_keyframes] = rai_config.make_stacking_with_holding_env(
+            skip_ik=skip_ik
+        )
 
         self.robots = ["a1", "a2"]
         rai_env.__init__(self)
+        if skip_ik:
+            self.tasks = []
+            self.constraints = []
+            return
         self.manipulating_env = True
 
         home_pose = self.C.getJointState()
@@ -1400,7 +1493,7 @@ class CarrierOpenArmSorting(SequenceMixin, rai_env):
     def __init__(self, openarm_dir=None, layout='around', num_keyframes=8, keyframe_seed=31,
                  boxes_per_stack=4, scatter_seed=7, goal_snapshot=None,
                  num_carriers=1, carrier_spacing=1.8, carry_constraint=None,
-                 max_tilt_degrees=20., sharp_boxes=False):
+                 max_tilt_degrees=20., sharp_boxes=False, skip_ik=False):
         if carry_constraint not in (None, 'upright', 'tilt'):
             raise ValueError('carry_constraint must be None, upright, or tilt')
         if not np.isfinite(max_tilt_degrees) or not 0 < max_tilt_degrees < 180:
@@ -1421,6 +1514,11 @@ class CarrierOpenArmSorting(SequenceMixin, rai_env):
         # rotation: gripper +Z points down, and yaw cannot vary between picks.
         self.grasp_transform = np.array([0., 0., 0., 0., 1., 0., 0.])
         self.robots = [f'a{i+1}' for i in range(2*num_carriers)]
+        if skip_ik:
+            rai_env.__init__(self)
+            self.tasks = []
+            self.constraints = []
+            return
         home = self.C.getJointState().copy()
         original_poses = [self.C.getFrame(f'obj{i}').getPose().copy() for i in range(len(assignments))]
         if goal_snapshot is not None and len(goal_snapshot) != 2*len(assignments)+1:
@@ -1520,10 +1618,16 @@ class UR5MixedAssembly(SequenceMixin, rai_env):
     Single-arm goals constrain only the working arm. Relative gripper pose
     constraints are active only while carrying a beam, not while approaching it.
     """
-    def __init__(self, num_layers=2, keyframe_seed=31, obstacles=False):
-        self.C, operations = rai_config.make_ur5_mixed_assembly_env(num_layers, keyframe_seed, obstacles)
+    def __init__(self, num_layers=2, keyframe_seed=31, obstacles=False, skip_ik: bool = False):
+        self.C, operations = rai_config.make_ur5_mixed_assembly_env(
+            num_layers, keyframe_seed, obstacles, skip_ik=skip_ik
+        )
         self.robots = ['a1', 'a2']
         rai_env.__init__(self)
+        if skip_ik:
+            self.tasks = []
+            self.constraints = []
+            return
         self.manipulating_env = True
         home = self.C.getJointState().copy()
         grippers = ['a1_ur_gripper_center', 'a2_ur_gripper_center']

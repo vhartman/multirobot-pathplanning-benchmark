@@ -36,17 +36,21 @@ class NonlinearGoal(Goal):
         self.sampler = sampler
 
     def satisfies_constraints(self, q, mode: "Mode", tolerance: float) -> bool:
-        return fun(q, mode)
+        return self.fun(q, mode)
 
     def sample(self, mode: "Mode") -> NDArray:
         return self.sampler(mode)
 
     def serialize(self) -> List:
-        raise NotImplementedError
+        raise NotImplementedError(
+            "NonlinearGoal holds arbitrary Python callables and cannot be serialized to JSON"
+        )
 
     @classmethod
     def from_data(cls, data):
-        raise NotImplementedError
+        raise NotImplementedError(
+            "NonlinearGoal holds arbitrary Python callables and cannot be deserialized from JSON"
+        )
 
 
 # class DummyGoal(ABC):
@@ -108,14 +112,18 @@ class ConditionalGoal(Goal):
 
         raise ValueError("No feasible goal in mode")
 
-    def serialize(self) -> List:
-        print("This is not yet implemented")
-        raise NotImplementedError
+    def serialize(self) -> Dict[str, List]:
+        return {
+            "conditions": [np.asarray(c, dtype=float).tolist() for c in self.conditions],
+            "goals": [np.asarray(g, dtype=float).tolist() for g in self.goals],
+        }
 
     @classmethod
     def from_data(cls, data):
-        print("This is not yet implemented")
-        raise NotImplementedError
+        return cls(
+            [np.asarray(c, dtype=float) for c in data["conditions"]],
+            [np.asarray(g, dtype=float) for g in data["goals"]],
+        )
 
 
 class GoalSet(Goal):
@@ -160,3 +168,25 @@ class SingleGoal(Goal):
     @classmethod
     def from_data(cls, data):
         return SingleGoal(np.array(data))
+
+
+GOAL_REGISTRY: Dict[str, type[Goal]] = {
+    "SingleGoal": SingleGoal,
+    "GoalSet": GoalSet,
+    "GoalRegion": GoalRegion,
+    "ConditionalGoal": ConditionalGoal,
+}
+
+
+def serialize_goal(goal: Goal) -> Dict[str, Any]:
+    name = type(goal).__name__
+    if name not in GOAL_REGISTRY:
+        raise TypeError(f"Goal type {name!r} is not serializable")
+    return {"type": name, "data": goal.serialize()}
+
+
+def deserialize_goal(payload: Dict[str, Any]) -> Goal:
+    name = payload["type"]
+    if name not in GOAL_REGISTRY:
+        raise ValueError(f"Unsupported goal type: {name!r}")
+    return GOAL_REGISTRY[name].from_data(payload["data"])

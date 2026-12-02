@@ -1,4 +1,6 @@
-from typing import Callable, Dict
+import copy
+from pathlib import Path
+from typing import Callable, Dict, Optional
 from importlib import import_module
 from functools import partial, wraps
 import random
@@ -52,10 +54,10 @@ def _deterministic(factory, seed=0):
     environment depended on the caller's RNG state, so each run seed planned a different instance.
     """
     @wraps(factory)
-    def build(**kwargs):
+    def build(*, instance_seed: int = seed, **kwargs):
         py, npy = random.getstate(), np.random.get_state()
-        random.seed(seed)
-        np.random.seed(seed)
+        random.seed(instance_seed)
+        np.random.seed(instance_seed)
         try:
             return factory(**kwargs)
         finally:
@@ -87,8 +89,32 @@ def get_all_environments():
         _load_optional_backend(prefix, required=False)
     return REGISTRY
 
-def get_env_by_name(name: str, **kwargs) -> BaseProblem:
-    """Construct a named environment; keyword arguments override preset defaults."""
+def get_env_by_name(
+    name: str | Path,
+    *,
+    instance_seed: int = 0,
+    backend: Optional[str] = None,
+    allow_scene_drift: bool = False,
+    **kwargs,
+) -> BaseProblem:
+    """Construct a named environment or load a frozen snapshot JSON.
+
+    Keyword arguments override preset defaults. ``instance_seed`` controls the
+    isolated builder RNG stream (distinct from planner trial seeds). Passing a
+    ``.json`` path loads a saved problem snapshot via ``load_snapshot``.
+    """
+    if isinstance(name, Path) or (isinstance(name, str) and name.endswith(".json")):
+        snap_path = Path(name)
+        if not snap_path.is_file():
+            raise FileNotFoundError(f"Snapshot file not found: {snap_path}")
+        from multi_robot_multi_goal_planning.problems.serialization import load_snapshot
+
+        return load_snapshot(
+            snap_path,
+            backend=backend,
+            allow_scene_drift=allow_scene_drift,
+        )
+
     prefix = name.partition(".")[0]
     if name not in REGISTRY and prefix in _OPTIONAL_BACKENDS:
         _load_optional_backend(prefix, required=True)
@@ -96,7 +122,15 @@ def get_env_by_name(name: str, **kwargs) -> BaseProblem:
         factory = REGISTRY[name]
     except KeyError:
         raise ValueError(f"Unknown environment: {name}") from None
-    return factory(**kwargs)
+    env = factory(instance_seed=int(instance_seed), **kwargs)
+    env._registry_name = name
+    env._registry_kwargs = copy.deepcopy(kwargs)
+    env._instance_seed = int(instance_seed)
+    if backend is not None:
+        from multi_robot_multi_goal_planning.problems.serialization import convert_env_backend
+
+        env = convert_env_backend(env, backend)
+    return env
 
 
 def list_envs(prefix: str = ""):

@@ -388,7 +388,7 @@ def _line_layout(num_robots, rails):
     return stations
 
 
-def make_welding_line_env(num_robots=8, rails="some", spots_per_robot=4, seed=0):
+def make_welding_line_env(num_robots=8, rails="some", spots_per_robot=4, seed=0, skip_ik=False, layout=None):
     rng = np.random.default_rng(1000 + seed)
     C = ry.Config()
     C.addFrame("world")
@@ -449,6 +449,14 @@ def make_welding_line_env(num_robots=8, rails="some", spots_per_robot=4, seed=0)
             [0.26, 0, 0]).setRelativeQuaternion(tool_q).setColor([0.25, 0.25, 0.25]).setContact(-1)
         C.addFrame(r + "gun_point", ee).setShape(ry.ST.marker, [0.03]).setRelativePosition([0.32, 0, 0])
     home = C.getJointState().copy()
+    if skip_ik:
+        if layout and layout.get("spot_markers"):
+            for m in layout["spot_markers"]:
+                C.addFrame(m["name"]).setShape(ry.ST.sphere, [0.018]).setPosition(
+                    m["pos"]
+                ).setColor(m["color"]).setContact(0)
+        C.setJointState(home)
+        return C, robots, {}, dict(stations=stations, spot_labels={}, home_conflicts={}, rails=rails, layout=layout)
     moving = _moving_frames(C, rng)
     for r in robots:
         ok, conf = _check_pose(C, r, robots, moving)
@@ -527,13 +535,16 @@ def make_welding_line_env(num_robots=8, rails="some", spots_per_robot=4, seed=0)
                     break
         if len(keyframes[r]) < spots_per_robot:
             raise RuntimeError(f"welding line: only {len(keyframes[r])} reachable spots for {r}")
+    spot_markers = []
     for i, r in enumerate(robots):
         for j, (label, p) in enumerate(labels[r]):
+            col = list(PALETTE[i % len(PALETTE)])
             C.addFrame(f"spot_{r}{j}").setShape(ry.ST.sphere, [0.018]).setPosition(list(p)).setColor(
-                PALETTE[i % len(PALETTE)]).setContact(0)
+                col).setContact(0)
+            spot_markers.append({"name": f"spot_{r}{j}", "pos": [float(x) for x in p], "color": col})
     C.setJointState(home)
     scene = dict(stations=stations, spot_labels={r: [l for l, _ in labels[r]] for r in robots},
-                 home_conflicts=conflicts, rails=rails)
+                 home_conflicts=conflicts, rails=rails, layout={"spot_markers": spot_markers})
     return C, robots, keyframes, scene
 
 
@@ -549,9 +560,16 @@ def make_welding_line_env(num_robots=8, rails="some", spots_per_robot=4, seed=0)
 class rai_welding_line(SequenceMixin, rai_env):
     """Car-body welding line, round robin: every robot's j-th spot before anyone's (j+1)-th, then all home."""
 
-    def __init__(self, num_robots=8, rails="some", spots_per_robot=4, seed=0):
-        self.C, self.robots, keyframes, self.scene = make_welding_line_env(num_robots, rails, spots_per_robot, seed)
+    def __init__(self, num_robots=8, rails="some", spots_per_robot=4, seed=0, skip_ik=False, layout=None):
+        self.C, self.robots, keyframes, self.scene = make_welding_line_env(
+            num_robots, rails, spots_per_robot, seed, skip_ik=skip_ik, layout=layout
+        )
+        self._scene_layout = self.scene.get("layout")
         rai_env.__init__(self)
+        if skip_ik:
+            self.tasks = []
+            self.constraints = []
+            return
         self.tasks = [Task(f"{r}spot{j}", [r], SingleGoal(q)) for r in self.robots for j, q in enumerate(keyframes[r])]
         self.tasks.append(Task("terminal", self.robots, SingleGoal(self.C.getJointState())))
         self.sequence = self._make_sequence_from_names(
@@ -570,9 +588,16 @@ class rai_welding_line(SequenceMixin, rai_env):
 class rai_welding_line_dep(DependencyGraphMixin, rai_env):
     """Welding line with an independent chain of spots per robot (any interleaving), then all home."""
 
-    def __init__(self, num_robots=8, rails="some", spots_per_robot=4, seed=0):
-        self.C, self.robots, keyframes, self.scene = make_welding_line_env(num_robots, rails, spots_per_robot, seed)
+    def __init__(self, num_robots=8, rails="some", spots_per_robot=4, seed=0, skip_ik=False, layout=None):
+        self.C, self.robots, keyframes, self.scene = make_welding_line_env(
+            num_robots, rails, spots_per_robot, seed, skip_ik=skip_ik, layout=layout
+        )
+        self._scene_layout = self.scene.get("layout")
         rai_env.__init__(self)
+        if skip_ik:
+            self.tasks = []
+            self.constraints = []
+            return
         self.tasks = [Task(f"{r}spot{j}", [r], SingleGoal(q)) for r in self.robots for j, q in enumerate(keyframes[r])]
         self.tasks.append(Task("terminal", self.robots, SingleGoal(self.C.getJointState())))
         self.graph = DependencyGraph()
@@ -588,7 +613,7 @@ class rai_welding_line_dep(DependencyGraphMixin, rai_env):
 
 
 # ------------------------------------------------------------------------------------------------ shared bin
-def make_shared_bin_env(num_arms=3, bin_width=0.26, targets_per_arm=3, wall_height=0.14, radius=0.56, seed=0):
+def make_shared_bin_env(num_arms=3, bin_width=0.26, targets_per_arm=3, wall_height=0.14, radius=0.56, seed=0, skip_ik=False, layout=None):
     rng = np.random.default_rng(2000 + seed)
     C = ry.Config()
     C.addFrame("world")
@@ -613,6 +638,14 @@ def make_shared_bin_env(num_arms=3, bin_width=0.26, targets_per_arm=3, wall_heig
         C.addFile(model, namePrefix=r).setParent(base).setRelativePosition([0, 0, 0.01]).setRelativeQuaternion(
             _qz(a + np.pi)).setJoint(ry.JT.rigid)  # base x towards the bin: the home pose looks at it
     home = C.getJointState().copy()
+    if skip_ik:
+        if layout and layout.get("pad_markers"):
+            for m in layout["pad_markers"]:
+                C.addFrame(m["name"]).setShape(ry.ST.box, [0.07, 0.07, 0.004]).setPosition(
+                    m["pos"]
+                ).setColor(m["color"]).setContact(0)
+        C.setJointState(home)
+        return C, robots, {}, {}, dict(bin_width=w, wall_height=wall_height, home_conflicts={}, layout=layout)
     moving = _moving_frames(C, rng)
     for r in robots:
         ok, conf = _check_pose(C, r, robots, moving)
@@ -622,6 +655,7 @@ def make_shared_bin_env(num_arms=3, bin_width=0.26, targets_per_arm=3, wall_heig
     in_bin = [(0, 0), (d, d), (-d, -d), (d, -d), (-d, d)]
     down = np.array([0, 0, -1.0])
     keyframes, conflicts, names = {}, {}, {}
+    pad_markers = []
     accept = lambda r: (lambda ok_c: ok_c[1] if ok_c[0] and not ok_c[1] else None)(_check_pose(C, r, robots, moving))
     for i, (r, a) in enumerate(zip(robots, angles)):
         b = np.array([radius * np.cos(a), radius * np.sin(a)])
@@ -649,10 +683,13 @@ def make_shared_bin_env(num_arms=3, bin_width=0.26, targets_per_arm=3, wall_heig
                 conflicts[r].append(sorted(conf))
                 names[r].append(f"{r}{kind}{j}")
                 if kind == "drop":
+                    col = list(PALETTE[i % len(PALETTE)]) + [0.7]
+                    pos = [float(p[0]), float(p[1]), float(z0 + 0.002)]
                     C.addFrame(f"pad_{r}{j}").setShape(ry.ST.box, [0.07, 0.07, 0.004]).setPosition(
-                        [p[0], p[1], z0 + 0.002]).setColor(PALETTE[i % len(PALETTE)] + [0.7]).setContact(0)
+                        pos).setColor(col).setContact(0)
+                    pad_markers.append({"name": f"pad_{r}{j}", "pos": pos, "color": col})
     C.setJointState(home)
-    return C, robots, keyframes, names, dict(bin_width=w, wall_height=wall_height, home_conflicts=conflicts)
+    return C, robots, keyframes, names, dict(bin_width=w, wall_height=wall_height, home_conflicts=conflicts, layout={"pad_markers": pad_markers})
 
 
 @register([
@@ -665,10 +702,15 @@ def make_shared_bin_env(num_arms=3, bin_width=0.26, targets_per_arm=3, wall_heig
 class rai_shared_bin(SequenceMixin, rai_env):
     """Shared narrow bin, round robin: a1 reach in, a1 drop, a2 reach in, a2 drop, ..., then all home."""
 
-    def __init__(self, num_arms=3, bin_width=0.26, targets_per_arm=3, wall_height=0.14, seed=0):
+    def __init__(self, num_arms=3, bin_width=0.26, targets_per_arm=3, wall_height=0.14, seed=0, skip_ik=False, layout=None):
         self.C, self.robots, keyframes, names, self.scene = make_shared_bin_env(
-            num_arms, bin_width, targets_per_arm, wall_height, seed=seed)
+            num_arms, bin_width, targets_per_arm, wall_height, seed=seed, skip_ik=skip_ik, layout=layout)
+        self._scene_layout = self.scene.get("layout")
         rai_env.__init__(self)
+        if skip_ik:
+            self.tasks = []
+            self.constraints = []
+            return
         self.tasks = [Task(n, [r], SingleGoal(q)) for r in self.robots for n, q in zip(names[r], keyframes[r])]
         self.tasks.append(Task("terminal", self.robots, SingleGoal(self.C.getJointState())))
         order = [names[r][2 * j + k] for j in range(targets_per_arm) for r in self.robots for k in (0, 1)]
@@ -686,10 +728,15 @@ class rai_shared_bin(SequenceMixin, rai_env):
 class rai_shared_bin_dep(DependencyGraphMixin, rai_env):
     """Shared narrow bin, a chain per arm (reach in, drop, reach in, ...): the planner decides who goes first."""
 
-    def __init__(self, num_arms=3, bin_width=0.26, targets_per_arm=3, wall_height=0.14, seed=0):
+    def __init__(self, num_arms=3, bin_width=0.26, targets_per_arm=3, wall_height=0.14, seed=0, skip_ik=False, layout=None):
         self.C, self.robots, keyframes, names, self.scene = make_shared_bin_env(
-            num_arms, bin_width, targets_per_arm, wall_height, seed=seed)
+            num_arms, bin_width, targets_per_arm, wall_height, seed=seed, skip_ik=skip_ik, layout=layout)
+        self._scene_layout = self.scene.get("layout")
         rai_env.__init__(self)
+        if skip_ik:
+            self.tasks = []
+            self.constraints = []
+            return
         self.tasks = [Task(n, [r], SingleGoal(q)) for r in self.robots for n, q in zip(names[r], keyframes[r])]
         self.tasks.append(Task("terminal", self.robots, SingleGoal(self.C.getJointState())))
         self.graph = DependencyGraph()
@@ -705,7 +752,7 @@ class rai_shared_bin_dep(DependencyGraphMixin, rai_env):
 
 
 # -------------------------------------------------------------------------------------- container with a lid
-def make_container_env(task="unpack", layers=1, width=None, seed=0, num_arms=2):
+def make_container_env(task="unpack", layers=1, width=None, seed=0, num_arms=2, skip_ik=False):
     """UR5s (2, 3 or 4) at a table with a lidded container in the middle. unpack: a1 lifts the lid off by its
     handle and sets it on the table, then the arms take the objects out (top layer first) to pads on their own side.
     pack: the objects go from the pads into the container (bottom layer first), then a1 puts the lid on. Two arms
@@ -795,6 +842,8 @@ def make_container_env(task="unpack", layers=1, width=None, seed=0, num_arms=2):
         C.addFrame(f"pad_{i}").setShape(ry.ST.box, [0.07, 0.07, 0.002]).setPosition(
             [pad[0], pad[1], z0 + 0.001]).setColor(colour + [0.5]).setContact(0)
     home = C.getJointState().copy()
+    if skip_ik:
+        return C, robots, [], dict(task=task, layers=layers, width=w, wall_height=hc, home_conflicts={}, num_arms=num_arms)
     moving = _moving_frames(C, rng)
     for r in robots:
         ok, conf = _check_pose(C, r, robots, moving)
@@ -878,9 +927,13 @@ def make_container_env(task="unpack", layers=1, width=None, seed=0, num_arms=2):
 class rai_container_lid(SequenceMixin, rai_env):
     """Lidded container: lid off, objects out (unpack), or objects in, lid on (pack); then all arms home."""
 
-    def __init__(self, task="unpack", layers=1, seed=0, num_arms=2):
-        self.C, self.robots, steps, self.scene = make_container_env(task, layers, seed=seed, num_arms=num_arms)
+    def __init__(self, task="unpack", layers=1, seed=0, num_arms=2, skip_ik=False):
+        self.C, self.robots, steps, self.scene = make_container_env(task, layers, seed=seed, num_arms=num_arms, skip_ik=skip_ik)
         rai_env.__init__(self)
+        if skip_ik:
+            self.tasks = []
+            self.constraints = []
+            return
         self.manipulating_env = True
         self.tasks = []
         for r, frame, q_pick, q_place in steps:
@@ -902,9 +955,13 @@ class rai_container_lid(SequenceMixin, rai_env):
 class rai_container_lid_dep(DependencyGraphMixin, rai_env):
     """Unpacking with a chain per arm: per-arm object chains, each starting after a1 removes the lid."""
 
-    def __init__(self, layers=1, seed=0, num_arms=2):
-        self.C, self.robots, steps, self.scene = make_container_env("unpack", layers, seed=seed, num_arms=num_arms)
+    def __init__(self, layers=1, seed=0, num_arms=2, skip_ik=False):
+        self.C, self.robots, steps, self.scene = make_container_env("unpack", layers, seed=seed, num_arms=num_arms, skip_ik=skip_ik)
         rai_env.__init__(self)
+        if skip_ik:
+            self.tasks = []
+            self.constraints = []
+            return
         self.manipulating_env = True
         self.tasks = []
         self.graph = DependencyGraph()

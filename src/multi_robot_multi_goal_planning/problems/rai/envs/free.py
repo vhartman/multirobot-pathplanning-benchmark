@@ -84,7 +84,7 @@ class rai_two_dim_env(FreeMixin, rai_env):
                 "a2": np.array([-0.7, -0.7]),
             }
 
-def make_piano_mover_env(view: bool = False):
+def make_piano_mover_env(view: bool = False, skip_ik: bool = False):
     C = rai_config.make_table_with_walls(2, 2)
     table = C.getFrame("table")
 
@@ -155,6 +155,9 @@ def make_piano_mover_env(view: bool = False):
     if view:
         C.view(True)
 
+    if skip_ik:
+        return C, []
+
     def pick_and_place(agent, object, goal):
         c_tmp = ry.Config()
         c_tmp.addConfigurationCopy(C)
@@ -220,8 +223,8 @@ def make_piano_mover_env(view: bool = False):
 
 @register("rai.unassigned_piano")
 class rai_unassigned_piano_mover(FreeMixin, rai_env):
-    def __init__(self, agents_can_rotate=True):
-        self.C, all_keyframes = make_piano_mover_env()
+    def __init__(self, agents_can_rotate=True, skip_ik: bool = False):
+        self.C, all_keyframes = make_piano_mover_env(skip_ik=skip_ik)
         # self.C.view(True)
 
         home_pose = self.C.getJointState()
@@ -229,6 +232,10 @@ class rai_unassigned_piano_mover(FreeMixin, rai_env):
         self.robots = ["a1", "a2"]
 
         rai_env.__init__(self)
+        if skip_ik:
+            self.tasks = []
+            self.constraints = []
+            return
 
         self.manipulating_env = True
 
@@ -316,14 +323,21 @@ class rai_unassigned_piano_mover(FreeMixin, rai_env):
 
 @register("rai.unassigned_cleanup")
 class rai_unassigned_pile_cleanup(FreeMixin, rai_env):
-    def __init__(self, num_boxes = 5):
+    def __init__(self, num_boxes=5, skip_ik: bool = False):
         self.C, keyframes = rai_config.make_box_pile_env(
-            num_boxes=num_boxes, random_orientation=False, compute_all_keyframes=True
+            num_boxes=num_boxes,
+            random_orientation=False,
+            compute_all_keyframes=True,
+            skip_ik=skip_ik,
         )
 
         self.robots = ["a1_", "a2_"]
 
         rai_env.__init__(self)
+        if skip_ik:
+            self.tasks = []
+            self.constraints = []
+            return
 
         self.manipulating_env = True
 
@@ -403,12 +417,16 @@ class rai_unassigned_pile_cleanup(FreeMixin, rai_env):
 
 @register("rai.unassigned_stacking")
 class rai_unassigned_stacking(FreeMixin, rai_env):
-    def __init__(self, num_robots=4, num_boxes: int = 4):
+    def __init__(self, num_robots=4, num_boxes: int = 4, skip_ik: bool = False):
         self.C, keyframes, self.robots = rai_config.make_box_stacking_env(
-            num_robots, num_boxes, make_and_return_all_keyframes=True
+            num_robots, num_boxes, make_and_return_all_keyframes=True, skip_ik=skip_ik
         )
 
         rai_env.__init__(self)
+        if skip_ik:
+            self.tasks = []
+            self.constraints = []
+            return
 
         self.manipulating_env = True
 
@@ -515,12 +533,16 @@ class rai_unassigned_stacking(FreeMixin, rai_env):
 
 @register("rai.unordered_bottles")
 class rai_ur10_arm_bottle_unordered_env(FreeMixin, rai_env):
-    def __init__(self):
-        self.C, keyframes = rai_config.make_bottle_insertion()
+    def __init__(self, skip_ik: bool = False):
+        self.C, keyframes = rai_config.make_bottle_insertion(skip_ik=skip_ik)
 
         self.robots = ["a0", "a1"]
 
         rai_env.__init__(self)
+        if skip_ik:
+            self.tasks = []
+            self.constraints = []
+            return
 
         self.manipulating_env = True
 

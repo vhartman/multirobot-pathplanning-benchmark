@@ -4,6 +4,33 @@ from .joint_space import JointSpaceLength, JointNormGeometry
 from .base import MotionCost, configuration, coordinates, endpoint_pairs
 
 
+def serialize_cost(cost: MotionCost) -> dict:
+    if isinstance(cost, JointSpaceLength):
+        return {
+            "type": "joint",
+            "metric": cost.metric,
+            "reduction": cost.reduction,
+            "sum_weight": float(cost.sum_weight),
+        }
+    from .workspace import WorkspaceLength
+
+    if isinstance(cost, WorkspaceLength):
+        if cost.frame_names is None:
+            raise TypeError(
+                "WorkspaceLength without frame_names cannot be serialized; "
+                "construct it via workspace_cost(env, frame_names, ...)"
+            )
+        return {
+            "type": "workspace",
+            "frames": list(cost.frame_names),
+            "reduction": cost.reduction,
+            "sum_weight": float(cost.sum_weight),
+            "resolution": float(cost.resolution),
+            "cache_size": int(cost.cache_size),
+        }
+    raise TypeError(f"Unsupported motion cost for serialization: {type(cost).__name__}")
+
+
 def make_cost(env, settings):
     options = dict(settings)
     kind = options.pop("type", "joint")

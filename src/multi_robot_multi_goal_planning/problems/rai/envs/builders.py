@@ -4,7 +4,7 @@ import robotic as ry
 import numpy as np
 import argparse
 
-from typing import List
+from typing import Dict, List, Optional
 
 import os.path
 from pathlib import Path
@@ -17,7 +17,8 @@ import json
 
 
 def make_affine_pick_place_env(kind="rail", num_robots=3, corridor_width=.24, objects_per_robot=4,
-                              rail_length=None, compact=False, corridor_shape='rectangle'):
+                              rail_length=None, compact=False, corridor_shape='rectangle',
+                              skip_ik: bool = False):
     """UR5 pick/place: shared floor rail or a marked mobile-base operating lane.
 
     The lane is an operational restriction, not a wall: the arm may reach over
@@ -93,6 +94,8 @@ def make_affine_pick_place_env(kind="rail", num_robots=3, corridor_width=.24, ob
             obj=f'obj{i}_{j}';goal=f'goal{i}_{j}'
             C.addFrame(obj,'table').setShape(ry.ST.box,[.055,.055,.06]).setPosition(point(x0,y,.49)).setQuaternion(quat).setColor([[.85,.3,.2],[.2,.65,.8]][j%2]).setContact(1).setMass(.1).setJoint(ry.JT.rigid)
             C.addFrame(goal).setShape(ry.ST.box,[.065,.065,.004]).setPosition(point(x1,y,.462)).setQuaternion(quat).setColor([.25,.65,.3,.5]).setContact(0)
+            if skip_ik:
+                continue
             qs=[]
             for endpoint,x in enumerate((x0,x1)):
                 C.setJointState(home)
@@ -335,7 +338,9 @@ def make_2d_rai_env_no_obs_three_agents(view: bool = False, agents_can_rotate=Tr
     return C
 
 
-def make_2d_rai_env(view: bool = False, agents_can_rotate=True):
+def make_2d_rai_env(
+    view: bool = False, agents_can_rotate=True, skip_ik: bool = False
+):
     if not isinstance(agents_can_rotate, list):
         agents_can_rotate = [agents_can_rotate] * 2
     else:
@@ -429,6 +434,9 @@ def make_2d_rai_env(view: bool = False, agents_can_rotate=True):
 
     if view:
         C.view(True)
+
+    if skip_ik:
+        return C, []
 
     komo = ry.KOMO(C, phases=3, slicesPerPhase=1, kOrder=1, enableCollisions=True)
     komo.addObjective([], ry.FS.accumulatedCollisions, [], ry.OT.eq, [1e1])
@@ -565,6 +573,9 @@ def make_random_two_dim(
     num_goals: int = 3,
     agents_can_rotate=True,
     view: bool = False,
+    layout=None,
+    skip_ik: bool = False,
+    return_layout: bool = False,
 ):
     if not isinstance(agents_can_rotate, list):
         agents_can_rotate = [agents_can_rotate] * num_agents
@@ -573,10 +584,55 @@ def make_random_two_dim(
 
     C = make_table_with_walls(4, 4)
 
+    if layout is not None:
+        table = C.getFrame("table")
+        for idx, ag in enumerate(layout["agents"]):
+            pre = (
+                C.addFrame(f"pre_agent_{idx}_frame")
+                .setParent(table)
+                .setPosition(table.getPosition() + [0, 0, 0.07])
+                .setShape(ry.ST.marker, size=[0.05])
+                .setContact(0)
+                .setJoint(ry.JT.rigid)
+            )
+            f = (
+                C.addFrame(f"a{idx}")
+                .setParent(pre)
+                .setShape(ry.ST.cylinder, size=[4, 0.1, 0.06, 0.2])
+                .setColor(ag["color"])
+                .setContact(1)
+            )
+            if agents_can_rotate[idx]:
+                f.setJoint(
+                    ry.JT.transXYPhi, limits=np.array([-2, 2, -2, 2, -3.14, 3.14])
+                ).setJointState([ag["pos"][0], ag["pos"][1], ag["rot"]])
+            else:
+                f.setJoint(
+                    ry.JT.transXY, limits=np.array([-2, 2, -2, 2, -3.14, 3.14])
+                ).setJointState([ag["pos"][0], ag["pos"][1]])
+        for idx, obs in enumerate(layout["obstacles"]):
+            C.addFrame(f"obs{idx}").setParent(table).setPosition(
+                table.getPosition() + [obs["pos"][0], obs["pos"][1], 0.07]
+            ).setShape(
+                ry.ST.box, size=[obs["size"][0], obs["size"][1], 0.06, 0.005]
+            ).setContact(-2).setColor([0, 0, 0]).setJoint(ry.JT.rigid)
+        for gm in layout.get("goal_markers", []):
+            C.addFrame(gm["name"]).setParent(table).setShape(
+                ry.ST.box, size=[0.1, 0.1, 0.06, 0.005]
+            ).setColor(gm["color"]).setContact(0).setRelativePosition(
+                [gm["pos"][0], gm["pos"][1], 0.07]
+            )
+        if return_layout:
+            return C, [], layout
+        return C, []
+
     added_agents = 0
     agent_names = []
 
     colors = []
+    recorded_agents = []
+    recorded_obstacles = []
+    recorded_goal_markers = []
 
     while added_agents < num_agents:
         c_coll_tmp = ry.Config()
@@ -626,6 +682,9 @@ def make_random_two_dim(
             C.addConfigurationCopy(c_coll_tmp)
 
             colors.append(color)
+            recorded_agents.append(
+                {"pos": [float(pos[0]), float(pos[1])], "rot": float(rot), "color": color.tolist()}
+            )
         else:
             colls = c_coll_tmp.getCollisions()
             for c in colls:
@@ -655,6 +714,9 @@ def make_random_two_dim(
 
             C.clear()
             C.addConfigurationCopy(c_coll_tmp)
+            recorded_obstacles.append(
+                {"pos": [float(pos[0]), float(pos[1])], "size": [float(size[0]), float(size[1])]}
+            )
         # else:
         #     colls = c_coll_tmp.getCollisions()
         #     for c in colls:
@@ -686,11 +748,16 @@ def make_random_two_dim(
 
             if binary_collision_free:
                 color = colors[i]
-                C.addFrame(f"goal_{agent}_{added_goals}").setParent(
+                g_name = f"goal_{agent}_{added_goals}"
+                g_color = [float(color[0]), float(color[1]), float(color[2]), 0.3]
+                C.addFrame(g_name).setParent(
                     C.getFrame("table")
                 ).setShape(ry.ST.box, size=[0.1, 0.1, 0.06, 0.005]).setColor(
-                    [color[0], color[1], color[2], 0.3]
+                    g_color
                 ).setContact(0).setRelativePosition([pos[0], pos[1], 0.07])
+                recorded_goal_markers.append(
+                    {"name": g_name, "pos": [float(pos[0]), float(pos[1])], "color": g_color}
+                )
 
                 keyframes.append(q)
                 added_goals += 1
@@ -698,6 +765,12 @@ def make_random_two_dim(
     if view:
         C.view(True)
 
+    if return_layout:
+        return C, keyframes, {
+            "agents": recorded_agents,
+            "obstacles": recorded_obstacles,
+            "goal_markers": recorded_goal_markers,
+        }
     return C, keyframes
 
 
@@ -706,6 +779,9 @@ def make_random_two_dim_single_goal(
     num_obstacles: int = 5,
     agents_can_rotate=True,
     view: bool = False,
+    layout: Optional[Dict] = None,
+    skip_ik: bool = False,
+    return_layout: bool = False,
 ):
     if not isinstance(agents_can_rotate, list):
         agents_can_rotate = [agents_can_rotate] * num_agents
@@ -714,120 +790,184 @@ def make_random_two_dim_single_goal(
 
     C = make_table_with_walls(4, 4)
 
-    added_agents = 0
     agent_names = []
-
     colors = []
 
-    while added_agents < num_agents:
-        c_coll_tmp = ry.Config()
-        c_coll_tmp.addConfigurationCopy(C)
-
-        pos = np.random.rand(2) * 4 - 2
-        rot = np.random.rand() * 6 - 3
-        size = np.random.rand(2) * 0.2 + 0.3
-        color = np.random.rand(3)
-
-        pre_agent_1_frame = (
-            c_coll_tmp.addFrame(f"pre_agent_{added_agents}_frame")
-            .setParent(c_coll_tmp.getFrame("table"))
-            .setPosition(c_coll_tmp.getFrame("table").getPosition() + [0, 0, 0.07])
-            .setShape(ry.ST.marker, size=[0.05])
-            .setContact(0)
-            .setJoint(ry.JT.rigid)
-        )
-
-        if agents_can_rotate[added_agents]:
-            c_coll_tmp.addFrame(f"a{added_agents}").setParent(
-                pre_agent_1_frame
-            ).setShape(
-                # ry.ST.box, size=[size[0], size[1], 0.06, 0.2]
-                ry.ST.cylinder,
-                size=[4, 0.1, 0.06, 0.2],
-            ).setColor(color).setContact(1).setJoint(
-                ry.JT.transXYPhi, limits=np.array([-2, 2, -2, 2, -3.14, 3.14])
-            ).setJointState([pos[0], pos[1], rot])
-        else:
-            c_coll_tmp.addFrame(f"a{added_agents}").setParent(
-                pre_agent_1_frame
-            ).setShape(
-                # ry.ST.box, size=[size[0], size[1], 0.06, 0.2]
-                ry.ST.cylinder,
-                size=[4, 0.1, 0.06, 0.2],
-            ).setColor(color).setContact(1).setJoint(
-                ry.JT.transXY, limits=np.array([-2, 2, -2, 2, -3.14, 3.14])
-            ).setJointState([pos[0], pos[1]])
-
-        binary_collision_free = c_coll_tmp.getCollisionFree()
-        if binary_collision_free:
-            agent_names.append(f"a{added_agents}")
-            added_agents += 1
-
-            C.clear()
-            C.addConfigurationCopy(c_coll_tmp)
-
+    if layout is not None:
+        recorded_layout = layout
+        for idx, agent_spec in enumerate(layout["agents"]):
+            pos = agent_spec["pos"]
+            rot = agent_spec["rot"]
+            color = agent_spec["color"]
+            pre_agent_1_frame = (
+                C.addFrame(f"pre_agent_{idx}_frame")
+                .setParent(C.getFrame("table"))
+                .setPosition(C.getFrame("table").getPosition() + [0, 0, 0.07])
+                .setShape(ry.ST.marker, size=[0.05])
+                .setContact(0)
+                .setJoint(ry.JT.rigid)
+            )
+            if agents_can_rotate[idx]:
+                C.addFrame(f"a{idx}").setParent(pre_agent_1_frame).setShape(
+                    ry.ST.cylinder,
+                    size=[4, 0.1, 0.06, 0.2],
+                ).setColor(color).setContact(1).setJoint(
+                    ry.JT.transXYPhi, limits=np.array([-2, 2, -2, 2, -3.14, 3.14])
+                ).setJointState([pos[0], pos[1], rot])
+            else:
+                C.addFrame(f"a{idx}").setParent(pre_agent_1_frame).setShape(
+                    ry.ST.cylinder,
+                    size=[4, 0.1, 0.06, 0.2],
+                ).setColor(color).setContact(1).setJoint(
+                    ry.JT.transXY, limits=np.array([-2, 2, -2, 2, -3.14, 3.14])
+                ).setJointState([pos[0], pos[1]])
+            agent_names.append(f"a{idx}")
             colors.append(color)
-        else:
-            colls = c_coll_tmp.getCollisions()
-            for c in colls:
-                if c[2] < 0:
-                    print(c)
 
-    added_obstacles = 0
+        for idx, obs_spec in enumerate(layout["obstacles"]):
+            pos = obs_spec["pos"]
+            size = obs_spec["size"]
+            C.addFrame(f"obs{idx}").setParent(
+                C.getFrame("table")
+            ).setPosition(
+                C.getFrame("table").getPosition() + [pos[0], pos[1], 0.07]
+            ).setShape(ry.ST.box, size=[size[0], size[1], 0.06, 0.005]).setContact(
+                -2
+            ).setColor([0, 0, 0]).setJoint(ry.JT.rigid)
 
-    while added_obstacles < num_obstacles:
-        c_coll_tmp = ry.Config()
-        c_coll_tmp.addConfigurationCopy(C)
+        if skip_ik:
+            if return_layout:
+                return C, [], recorded_layout
+            return C, []
+    else:
+        recorded_layout = {"agents": [], "obstacles": []}
+        added_agents = 0
 
-        pos = np.random.rand(2) * 4 - 2
-        size = np.random.rand(2) * 0.5 + 0.2
+        while added_agents < num_agents:
+            c_coll_tmp = ry.Config()
+            c_coll_tmp.addConfigurationCopy(C)
 
-        c_coll_tmp.addFrame(f"obs{added_obstacles}").setParent(
-            c_coll_tmp.getFrame("table")
-        ).setPosition(
-            c_coll_tmp.getFrame("table").getPosition() + [pos[0], pos[1], 0.07]
-        ).setShape(ry.ST.box, size=[size[0], size[1], 0.06, 0.005]).setContact(
-            -2
-        ).setColor([0, 0, 0]).setJoint(ry.JT.rigid)
+            pos = np.random.rand(2) * 4 - 2
+            rot = np.random.rand() * 6 - 3
+            size = np.random.rand(2) * 0.2 + 0.3
+            color = np.random.rand(3)
 
-        binary_collision_free = c_coll_tmp.getCollisionFree()
-        if binary_collision_free:
-            added_obstacles += 1
+            pre_agent_1_frame = (
+                c_coll_tmp.addFrame(f"pre_agent_{added_agents}_frame")
+                .setParent(c_coll_tmp.getFrame("table"))
+                .setPosition(c_coll_tmp.getFrame("table").getPosition() + [0, 0, 0.07])
+                .setShape(ry.ST.marker, size=[0.05])
+                .setContact(0)
+                .setJoint(ry.JT.rigid)
+            )
 
-            C.clear()
-            C.addConfigurationCopy(c_coll_tmp)
+            if agents_can_rotate[added_agents]:
+                c_coll_tmp.addFrame(f"a{added_agents}").setParent(
+                    pre_agent_1_frame
+                ).setShape(
+                    # ry.ST.box, size=[size[0], size[1], 0.06, 0.2]
+                    ry.ST.cylinder,
+                    size=[4, 0.1, 0.06, 0.2],
+                ).setColor(color).setContact(1).setJoint(
+                    ry.JT.transXYPhi, limits=np.array([-2, 2, -2, 2, -3.14, 3.14])
+                ).setJointState([pos[0], pos[1], rot])
+            else:
+                c_coll_tmp.addFrame(f"a{added_agents}").setParent(
+                    pre_agent_1_frame
+                ).setShape(
+                    # ry.ST.box, size=[size[0], size[1], 0.06, 0.2]
+                    ry.ST.cylinder,
+                    size=[4, 0.1, 0.06, 0.2],
+                ).setColor(color).setContact(1).setJoint(
+                    ry.JT.transXY, limits=np.array([-2, 2, -2, 2, -3.14, 3.14])
+                ).setJointState([pos[0], pos[1]])
+
+            binary_collision_free = c_coll_tmp.getCollisionFree()
+            if binary_collision_free:
+                agent_names.append(f"a{added_agents}")
+                recorded_layout["agents"].append(
+                    {
+                        "pos": [float(pos[0]), float(pos[1])],
+                        "rot": float(rot),
+                        "color": [float(c) for c in color],
+                    }
+                )
+                added_agents += 1
+
+                C.clear()
+                C.addConfigurationCopy(c_coll_tmp)
+
+                colors.append(color)
+            else:
+                colls = c_coll_tmp.getCollisions()
+                for c in colls:
+                    if c[2] < 0:
+                        print(c)
+
+        added_obstacles = 0
+
+        while added_obstacles < num_obstacles:
+            c_coll_tmp = ry.Config()
+            c_coll_tmp.addConfigurationCopy(C)
+
+            pos = np.random.rand(2) * 4 - 2
+            size = np.random.rand(2) * 0.5 + 0.2
+
+            c_coll_tmp.addFrame(f"obs{added_obstacles}").setParent(
+                c_coll_tmp.getFrame("table")
+            ).setPosition(
+                c_coll_tmp.getFrame("table").getPosition() + [pos[0], pos[1], 0.07]
+            ).setShape(ry.ST.box, size=[size[0], size[1], 0.06, 0.005]).setContact(
+                -2
+            ).setColor([0, 0, 0]).setJoint(ry.JT.rigid)
+
+            binary_collision_free = c_coll_tmp.getCollisionFree()
+            if binary_collision_free:
+                recorded_layout["obstacles"].append(
+                    {
+                        "pos": [float(pos[0]), float(pos[1])],
+                        "size": [float(size[0]), float(size[1])],
+                    }
+                )
+                added_obstacles += 1
+
+                C.clear()
+                C.addConfigurationCopy(c_coll_tmp)
 
     keyframes = []
 
-    while True:
-        c_coll_tmp = ry.Config()
-        c_coll_tmp.addConfigurationCopy(C)
+    if not skip_ik:
+        while True:
+            c_coll_tmp = ry.Config()
+            c_coll_tmp.addConfigurationCopy(C)
 
-        for i, agent in enumerate(agent_names):
-            pos = np.random.rand(2) * 4 - 2
-            rot = np.random.rand() * 6 - 3
+            for i, agent in enumerate(agent_names):
+                pos = np.random.rand(2) * 4 - 2
+                rot = np.random.rand() * 6 - 3
 
-            if agents_can_rotate[i]:
-                q = np.array([pos[0], pos[1], rot])
-            else:
-                q = np.array([pos[0], pos[1]])
+                if agents_can_rotate[i]:
+                    q = np.array([pos[0], pos[1], rot])
+                else:
+                    q = np.array([pos[0], pos[1]])
 
-            c_coll_tmp.setJointState(q, get_robot_joints(c_coll_tmp, agent))
+                c_coll_tmp.setJointState(q, get_robot_joints(c_coll_tmp, agent))
 
-        binary_collision_free = c_coll_tmp.getCollisionFree()
-        # c_coll_tmp.view(True)
+            binary_collision_free = c_coll_tmp.getCollisionFree()
+            # c_coll_tmp.view(True)
 
-        if binary_collision_free:
-            keyframes.append(c_coll_tmp.getJointState())
-            break
+            if binary_collision_free:
+                keyframes.append(c_coll_tmp.getJointState())
+                break
 
     if view:
         C.view(True)
 
+    if return_layout:
+        return C, keyframes, recorded_layout
     return C, keyframes
 
 
-def make_two_dim_handover(view: bool = False):
+def make_two_dim_handover(view: bool = False, skip_ik: bool = False):
     C = make_table_with_walls(4, 4)
     table = C.getFrame("table")
 
@@ -919,6 +1059,9 @@ def make_two_dim_handover(view: bool = False):
 
     if view:
         C.view(True)
+
+    if skip_ik:
+        return C, []
 
     def compute_handover():
         box = "obj1"
@@ -1047,7 +1190,9 @@ def make_two_dim_handover(view: bool = False):
     return C, np.concatenate([handover_keyframes, place_keyframes])
 
 
-def make_single_agent_mover_env(num_goals=30, view: bool = False):
+def make_single_agent_mover_env(
+    num_goals=30, view: bool = False, skip_ik: bool = False
+):
     C = make_table_with_walls(2, 2)
     table = C.getFrame("table")
 
@@ -1092,6 +1237,9 @@ def make_single_agent_mover_env(num_goals=30, view: bool = False):
     if view:
         C.view(True)
 
+    if skip_ik:
+        return C, []
+
     qHome = C.getJointState()
 
     komo = ry.KOMO(C, phases=3, slicesPerPhase=1, kOrder=1, enableCollisions=True)
@@ -1134,7 +1282,7 @@ def make_single_agent_mover_env(num_goals=30, view: bool = False):
     return C, sols
 
 
-def make_piano_mover_env(view: bool = False):
+def make_piano_mover_env(view: bool = False, skip_ik: bool = False):
     C = make_table_with_walls(2, 2)
     table = C.getFrame("table")
 
@@ -1204,6 +1352,9 @@ def make_piano_mover_env(view: bool = False):
 
     if view:
         C.view(True)
+
+    if skip_ik:
+        return C, []
 
     qHome = C.getJointState()
 
@@ -1498,7 +1649,7 @@ def make_two_dim_short_tunnel_env(view: bool = False, agents_can_rotate=True):
     return C, keyframes
 
 
-def make_2d_rai_env_3_agents(view: bool = False):
+def make_2d_rai_env_3_agents(view: bool = False, skip_ik: bool = False):
     C = make_table_with_walls(2, 2)
     table = C.getFrame("table")
 
@@ -1587,6 +1738,9 @@ def make_2d_rai_env_3_agents(view: bool = False):
     if view:
         C.view(True)
 
+    if skip_ik:
+        return C, []
+
     q_home = C.getJointState()
 
     komo = ry.KOMO(C, phases=6, slicesPerPhase=1, kOrder=1, enableCollisions=True)
@@ -1641,7 +1795,7 @@ def small_angle_quaternion(axis, delta_theta):
     return np.array([q_w, *q_xyz])
 
 
-def make_box_sorting_env(view: bool = False):
+def make_box_sorting_env(view: bool = False, skip_ik: bool = False):
     C = ry.Config()
 
     C.addFrame("floor").setPosition([0, 0, 0.0]).setShape(
@@ -1743,6 +1897,9 @@ def make_box_sorting_env(view: bool = False):
 
     if view:
         C.view(True)
+
+    if skip_ik:
+        return C, []
 
     qHome = C.getJointState()
 
@@ -1869,7 +2026,7 @@ def make_box_sorting_env(view: bool = False):
     return C, keyframes
 
 
-def make_ur10_arm_orientation_env(num_robots=2):
+def make_ur10_arm_orientation_env(num_robots=2, skip_ik: bool = False):
     assert num_robots <= 2
     C = ry.Config()
 
@@ -1921,6 +2078,9 @@ def make_ur10_arm_orientation_env(num_robots=2):
     C.addFrame("goal_2").setParent(C.getFrame("table")).setRelativePosition(np.array([0.1, 0, 0.15])).setShape(
         ry.ST.cylinder, size=[0.2, 0.05]
     ).setColor([0.3, 1, 0.3, 0.1]).setContact(0).setQuaternion([1, 0, 0, 0]).setJoint(ry.JT.rigid)
+
+    if skip_ik:
+        return C, [[], []]
 
     def compute_keyframes_for_obj(robot_prefix, box, goal="goal1"):
         c_tmp = ry.Config()
@@ -1994,7 +2154,7 @@ def make_ur10_arm_orientation_env(num_robots=2):
     return C, [k1, k2]
 
 
-def make_stacking_with_holding_env(num_robots=2):
+def make_stacking_with_holding_env(num_robots=2, skip_ik: bool = False):
     assert num_robots <= 2
     C = ry.Config()
 
@@ -2046,6 +2206,9 @@ def make_stacking_with_holding_env(num_robots=2):
     C.addFrame("goal_2").setParent(C.getFrame("table")).setRelativePosition(np.array([0.0, 0, 0.351])).setShape(
         ry.ST.cylinder, size=[0.2, 0.05]
     ).setColor([0.3, 1, 0.3, 0.1]).setContact(0).setQuaternion([1, 0, 0, 0]).setJoint(ry.JT.rigid)
+
+    if skip_ik:
+        return C, [[], []]
 
     # C.view(True)
 
@@ -2120,7 +2283,7 @@ def make_stacking_with_holding_env(num_robots=2):
     return C, [k1, k2]
 
 
-def make_single_arm_stick_env(clutter = False):
+def make_single_arm_stick_env(clutter=False, skip_ik: bool = False):
     C = ry.Config()
 
     C.addFrame("floor").setPosition([0, 0, 0.0]).setShape(
@@ -2211,6 +2374,9 @@ def make_single_arm_stick_env(clutter = False):
 
     # C.view(True)
 
+    if skip_ik:
+        return C, []
+
     def compute_pose_from_pos(robot_prefix, pos):
         c_tmp = ry.Config()
         c_tmp.addConfigurationCopy(C)
@@ -2273,7 +2439,9 @@ def make_single_arm_stick_env(clutter = False):
 
     return C, [start_pose, goal_pose]
 
-def make_dual_arm_stick_env(clutter=False, num_waypoints=2, clutter_seed=None):
+def make_dual_arm_stick_env(
+    clutter=False, num_waypoints=2, clutter_seed=None, skip_ik: bool = False
+):
     C = ry.Config()
 
     C.addFrame("floor").setPosition([0, 0, 0.0]).setShape(
@@ -2461,13 +2629,16 @@ def make_dual_arm_stick_env(clutter=False, num_waypoints=2, clutter_seed=None):
         keyframes = solve_komo_problem(komo, 20, c_tmp, False, 3, -1.5)
         return keyframes[0]
 
+    if skip_ik:
+        return C, [], []
+
     r1_poses = [compute_pose_from_pos("a1_", pt) for pt in r1_xy_list]
     r2_poses = [compute_pose_from_pos("a2_", pt) for pt in r2_xy_list]
 
     return C, r1_poses, r2_poses
 
 
-def make_dual_arm_stick_maze_env(num_waypoints=2):
+def make_dual_arm_stick_maze_env(num_waypoints=2, skip_ik: bool = False):
     """Dual UR10 arms sliding upright sticks through a structured tabletop S-maze."""
     C = ry.Config()
 
@@ -2580,12 +2751,15 @@ def make_dual_arm_stick_maze_env(num_waypoints=2):
         keyframes = solve_komo_problem(komo, 25, c_tmp, False, 3, -1.5)
         return keyframes[0]
 
+    if skip_ik:
+        return C, [], []
+
     r1_poses = [compute_pose_from_pos("a1_", pt) for pt in r1_xy_list]
     r2_poses = [compute_pose_from_pos("a2_", pt) for pt in r2_xy_list]
 
     return C, r1_poses, r2_poses
 
-def make_egg_carton_env(num_boxes=9, view: bool = False):
+def make_egg_carton_env(num_boxes=9, view: bool = False, skip_ik: bool = False):
     C = ry.Config()
 
     C.addFrame("floor").setPosition([0, 0, 0.0]).setShape(
@@ -2695,6 +2869,9 @@ def make_egg_carton_env(num_boxes=9, view: bool = False):
 
     qHome = C.getJointState()
 
+    if skip_ik:
+        return C, {"a1_": [], "a2_": []}
+
     def compute_keyframes_for_obj(robot_prefix, box, goal="goal1"):
         komo = ry.KOMO(C, phases=3, slicesPerPhase=1, kOrder=1, enableCollisions=True)
         komo.addObjective(
@@ -2775,7 +2952,9 @@ def make_egg_carton_env(num_boxes=9, view: bool = False):
     return C, keyframes
 
 
-def make_crl_logo_rearrangement_env(num_robots=4, view: bool = False):
+def make_crl_logo_rearrangement_env(
+    num_robots=4, view: bool = False, skip_ik: bool = False
+):
     assert num_robots <= 4, "Only a maximum of 4 robots are supported"
 
     C = ry.Config()
@@ -2939,6 +3118,9 @@ def make_crl_logo_rearrangement_env(num_robots=4, view: bool = False):
 
     if view:
         C.view(True)
+
+    if skip_ik:
+        return C, [], ["a1_", "a2_", "a3_", "a4_"][:num_robots]
 
     def compute_rearrangment(
         robot_prefix, box, intermediate_goal, goal, directly_place=False
@@ -3152,7 +3334,9 @@ def make_crl_logo_rearrangement_env(num_robots=4, view: bool = False):
     return C, keyframes, all_robots
 
 
-def make_box_rearrangement_env(num_robots=2, num_boxes=9, view: bool = False):
+def make_box_rearrangement_env(
+    num_robots=2, num_boxes=9, view: bool = False, skip_ik: bool = False
+):
     assert num_boxes <= 9, "A maximum of 9 boxes are supported"
     assert num_robots <= 4, "A maximum of 4 robots are supported"
 
@@ -3273,6 +3457,9 @@ def make_box_rearrangement_env(num_robots=2, num_boxes=9, view: bool = False):
 
     if view:
         C.view(True)
+
+    if skip_ik:
+        return C, [], ["a1_", "a2_", "a3_", "a4_"][:num_robots]
 
     # figure out what should go where
     # random.shuffle(boxes)
@@ -3525,7 +3712,12 @@ def make_box_rearrangement_env(num_robots=2, num_boxes=9, view: bool = False):
 
 
 def make_box_stacking_env(
-    num_robots=2, num_boxes=9, robot_types = "ur10", view: bool = False, make_and_return_all_keyframes: bool = False
+    num_robots=2,
+    num_boxes=9,
+    robot_types="ur10",
+    view: bool = False,
+    make_and_return_all_keyframes: bool = False,
+    skip_ik: bool = False,
 ):
     assert num_boxes <= 9, "A maximum of 9 boxes are supported"
     assert num_robots <= 6, "A maximum of 6 robots are supported"
@@ -3718,6 +3910,9 @@ def make_box_stacking_env(
 
     if view:
         C.view(True)
+
+    if skip_ik:
+        return C, [], all_robots
 
     # figure out what should go where
     random.shuffle(boxes)
@@ -3917,10 +4112,19 @@ def make_box_stacking_env(
 
         return C, keyframes, all_robots
     
-def make_isolated_box_stacking_env(num_robots=2, num_boxes_per_robot=9, robot_types = "ur10", view: bool = False, make_and_return_all_keyframes: bool = False):
+def make_isolated_box_stacking_env(
+    num_robots=2,
+    num_boxes_per_robot=9,
+    robot_types="ur10",
+    view: bool = False,
+    make_and_return_all_keyframes: bool = False,
+    skip_ik: bool = False,
+):
     C = ry.Config()
 
-    C_individual, keyframes, robot = make_box_stacking_env(1, num_boxes_per_robot, robot_types)
+    C_individual, keyframes, single_robots = make_box_stacking_env(
+        1, num_boxes_per_robot, robot_types, skip_ik=skip_ik
+    )
     
     grid_spacing = 3.5
     grid_cols = 3
@@ -3945,6 +4149,10 @@ def make_isolated_box_stacking_env(num_robots=2, num_boxes_per_robot=9, robot_ty
                 pos = C_individual.getFrame(f.name[len(prefix):]).getPosition()
                 f.setPosition(pos + offset)
 
+        if skip_ik:
+            all_robots.append(prefix + single_robots[0])
+            continue
+
         per_robot_keyframes = []
         for robot, box, poses, goal in keyframes:
             per_robot_keyframes.append((prefix + robot, prefix + box, poses, prefix + goal))
@@ -3952,6 +4160,9 @@ def make_isolated_box_stacking_env(num_robots=2, num_boxes_per_robot=9, robot_ty
         all_keyframes[prefix + robot] = per_robot_keyframes
 
         all_robots.append(prefix + robot)
+
+    if skip_ik:
+        return C, [], all_robots, {}
 
     # randomize keyframe ordering: merge per-robot sequences preserving relative order within each robot
     sequenced_keyframes = []
@@ -3975,7 +4186,11 @@ def make_isolated_box_stacking_env(num_robots=2, num_boxes_per_robot=9, robot_ty
     return C, sequenced_keyframes, all_robots, all_keyframes
 
 def make_pyramid_env(
-    num_robots=2, num_boxes=6, mixed_robots: bool = False, view: bool = False
+    num_robots=2,
+    num_boxes=6,
+    mixed_robots: bool = False,
+    view: bool = False,
+    skip_ik: bool = False,
 ):
     assert num_boxes <= 9, "A maximum of 6 boxes are supported"
     assert num_robots <= 4, "A maximum of 4 robots are supported"
@@ -4094,6 +4309,9 @@ def make_pyramid_env(
 
     if view:
         C.view(True)
+
+    if skip_ik:
+        return C, [], all_robots
 
     def compute_rearrangment(c_tmp, robot_prefix, box, goal):
         # set everything but the current box to non-contact
@@ -4254,7 +4472,7 @@ def make_pyramid_env(
     return C, keyframes, all_robots
 
 
-def make_handover_env(view: bool = False):
+def make_handover_env(view: bool = False, skip_ik: bool = False):
     C = ry.Config()
 
     C.addFrame("floor").setPosition([0, 0, 0.0]).setShape(
@@ -4309,6 +4527,9 @@ def make_handover_env(view: bool = False):
 
     if view:
         C.view(True)
+
+    if skip_ik:
+        return C, []
 
     qHome = C.getJointState()
     box = "obj1"
@@ -4404,7 +4625,7 @@ def make_handover_env(view: bool = False):
     return C, keyframes
 
 
-def make_bimanual_grasping_env(obstacle, view: bool = False):
+def make_bimanual_grasping_env(obstacle, view: bool = False, skip_ik: bool = False):
     C = ry.Config()
 
     C.addFrame("floor").setPosition([0, 0, 0.0]).setShape(
@@ -4490,6 +4711,9 @@ def make_bimanual_grasping_env(obstacle, view: bool = False):
     # ).setColor([0.3, 0.3, 0.3]).setContact(1)
 
     robots = ["a1_", "a2_"]
+
+    if skip_ik:
+        return C, robots, []
 
     if view:
         C.view(True)
@@ -4597,6 +4821,7 @@ def make_panda_waypoint_env(
     num_waypoints: int = 6,
     mixed_robots: bool = True,
     view: bool = False,
+    skip_ik: bool = False,
 ):
     if num_robots > 3:
         raise NotImplementedError("More than three robot arms are not supported.")
@@ -4678,6 +4903,9 @@ def make_panda_waypoint_env(
 
     qHome = C.getJointState()
 
+    if skip_ik:
+        return C, np.zeros((0, len(qHome)))
+
     def compute_pose_for_robot(robot_ee):
         komo = ry.KOMO(
             C,
@@ -4736,7 +4964,10 @@ def make_panda_waypoint_env(
 
 
 def make_panda_single_joint_goal_env(
-    num_robots: int = 3, num_waypoints: int = 6, view: bool = False
+    num_robots: int = 3,
+    num_waypoints: int = 6,
+    view: bool = False,
+    skip_ik: bool = False,
 ):
     if num_robots > 3:
         raise NotImplementedError("More than three robot arms are not supported.")
@@ -4797,6 +5028,9 @@ def make_panda_single_joint_goal_env(
 
     if view:
         C.view(True)
+
+    if skip_ik:
+        return C, []
 
     qHome = C.getJointState()
 
@@ -4859,7 +5093,9 @@ def quaternion_from_z_rotation(angle):
     return np.array([w, x, y, z])
 
 
-def make_welding_env(num_robots=4, num_pts=4, view: bool = False):
+def make_welding_env(
+    num_robots=4, num_pts=4, view: bool = False, skip_ik: bool = False
+):
     assert num_robots <= 4, "Number of robots should be less than or equal to 4"
 
     C = ry.Config()
@@ -4953,6 +5189,9 @@ def make_welding_env(num_robots=4, num_pts=4, view: bool = False):
 
     qHome = C.getJointState()
 
+    if skip_ik:
+        return C, np.zeros((0, len(qHome)))
+
     def compute_pose_for_robot(robot_ee):
         komo = ry.KOMO(
             C,
@@ -5028,7 +5267,13 @@ def make_welding_env(num_robots=4, num_pts=4, view: bool = False):
 
     return C, keyframes
 
-def make_flex_assembly(floating_ee = False, bottom_cubes = False, placement_offset = 0.0, view=False):
+def make_flex_assembly(
+    floating_ee=False,
+    bottom_cubes=False,
+    placement_offset=0.0,
+    view=False,
+    skip_ik: bool = False,
+):
     # When `placement_offset` is nonzero, each weld marker gets a child
     # "pre-placement" marker offset by `placement_offset` along the marker's
     # local z-axis. The planner then optimizes the welded object onto the
@@ -5165,6 +5410,9 @@ def make_flex_assembly(floating_ee = False, bottom_cubes = False, placement_offs
 
     C_org = ry.Config()
     C_org.addConfigurationCopy(C)
+
+    if skip_ik:
+        return C_org, []
 
     def compute_grasp_and_place(robot_prefix="a3_"):
         goal = "goal"
@@ -5347,7 +5595,9 @@ def make_flex_assembly(floating_ee = False, bottom_cubes = False, placement_offs
 
     return C_org, keyframes
 
-def make_multi_welding_env(view=False, num_pts_per_robot=4):
+def make_multi_welding_env(
+    view=False, num_pts_per_robot=4, skip_ik: bool = False
+):
     C = ry.Config()
 
     C.addFrame("floor").setPosition([0, 0, 0.0]).setShape(
@@ -5414,6 +5664,9 @@ def make_multi_welding_env(view=False, num_pts_per_robot=4):
 
     C_org = ry.Config()
     C_org.addConfigurationCopy(C)
+
+    if skip_ik:
+        return C_org, []
 
     def compute_grasp_and_place(robot_prefix="a3_"):
         goal = "goal"
@@ -5580,7 +5833,9 @@ def make_shelf_env(view: bool = False):
     pass
 
 
-def make_bottle_insertion(remove_non_moved_bottles: bool = False, view: bool = False):
+def make_bottle_insertion(
+    remove_non_moved_bottles: bool = False, view: bool = False, skip_ik: bool = False
+):
     C = ry.Config()
 
     C.addFrame("floor").setPosition([0, 0, 0.0]).setShape(
@@ -5601,6 +5856,9 @@ def make_bottle_insertion(remove_non_moved_bottles: bool = False, view: bool = F
         C.view(True)
 
     qHome = C.getJointState()
+
+    if skip_ik:
+        return C, []
 
     def compute_insertion_poses(ee, bottle):
         komo = ry.KOMO(C, phases=3, slicesPerPhase=1, kOrder=1, enableCollisions=True)
@@ -5754,7 +6012,7 @@ def is_z_axis_up(quaternion):
     return np.isclose(np.dot(z_axis, np.array([0, 0, 1])), 1.0, atol=1e-6)
 
 
-def make_two_arms_on_a_gantry():
+def make_two_arms_on_a_gantry(skip_ik: bool = False):
     robot_path = str(ASSET_ROOT / "models/rai/ur10/ur10_vacuum_upside_down.g")
 
     C = ry.Config()
@@ -5898,6 +6156,9 @@ def make_two_arms_on_a_gantry():
 
     # C.view(True)
 
+    if skip_ik:
+        return C, [[], [], [], []]
+
     def compute_rearrangment(
         robot_prefix, box, goal
     ):
@@ -5981,7 +6242,7 @@ def make_two_arms_on_a_gantry():
     return C, [k1, k2, k3, k4]
 
 
-def make_four_arms_on_a_gantry(*, sharp_boxes=False, num_boxes=4):
+def make_four_arms_on_a_gantry(*, sharp_boxes=False, num_boxes=4, skip_ik: bool = False):
     robot_path = str(ASSET_ROOT / "models/rai/ur10/ur10_vacuum_upside_down.g")
 
     C = ry.Config()
@@ -6144,6 +6405,9 @@ def make_four_arms_on_a_gantry(*, sharp_boxes=False, num_boxes=4):
 
     # C.view(True)
 
+    if skip_ik:
+        return C, []
+
     def compute_rearrangment(
         robot_prefix, box, goal
     ):
@@ -6298,7 +6562,7 @@ def make_husky_base_config():
 
     return C
 
-def make_static_fr3_duo_config():
+def make_static_fr3_duo_config(skip_ik: bool = False):
     C = ry.Config()
 
     table = C.addFrame("table").setPosition([0, 0, 0.0]).setShape(
@@ -6358,6 +6622,10 @@ def make_static_fr3_duo_config():
     ).setJoint(ry.JT.rigid)
 
     # C.view(True)
+
+    if skip_ik:
+        C.setJointState([0.5, 0.5], ["a1_right_fr3v2_joint6", "a2_left_fr3v2_joint6"])
+        return C, [], []
 
     def compute_poses(C, robot_prefix, box, goal):
         # set everything but the current box to non-contact
@@ -6441,7 +6709,7 @@ def make_static_fr3_duo_config():
     return C, [pre_pick_pose_a1, pre_place_pose_a1], [pre_pick_pose_a2, pre_place_pose_a2]
 
 
-def make_four_arm_stacking():
+def make_four_arm_stacking(skip_ik: bool = False):
     C = ry.Config()
 
     C.addFrame("floor").setPosition([0, 0, 0.0]).setShape(
@@ -6576,6 +6844,9 @@ def make_four_arm_stacking():
     # C.view(True)
 
     robots = ["a1_", "a2_", "a3_", "a4_"]
+
+    if skip_ik:
+        return C, robots, [], {}
 
     single_arm_objects = ["obj_1", "obj_2", "obj_4", "obj_5", "obj_7"]
     dual_arm_objects = ["obj_3", "obj_6"]
@@ -6797,7 +7068,7 @@ def make_four_arm_stacking():
 
     return C, robots, sequence, keyframes
 
-def make_goto_husky_env():
+def make_goto_husky_env(skip_ik: bool = False):
     C = make_husky_base_config()
     table = C.getFrame("table")
 
@@ -6818,6 +7089,9 @@ def make_goto_husky_env():
         .setColor([1, 0.5, 0])
         .setContact(0)
     )
+
+    if skip_ik:
+        return C, [], []
 
     def compute_reach_poses(prefix, goal):
         komo = ry.KOMO(
@@ -6895,7 +7169,7 @@ def make_goto_husky_env():
     return C, set_of_keyframes_left, set_of_keyframes_right
 
 
-def make_husky_single_arm_box_stacking_env():
+def make_husky_single_arm_box_stacking_env(skip_ik: bool = False):
     C = make_husky_base_config()
     floor = C.getFrame("table")
 
@@ -6955,6 +7229,9 @@ def make_husky_single_arm_box_stacking_env():
             break
 
     # C.view(True)
+
+    if skip_ik:
+        return C, [[], [], [], []]
 
     def compute_rearrangment(
         robot_prefix, box, goal
@@ -7068,7 +7345,7 @@ def make_husky_single_arm_box_stacking_env():
 
     return C, [k1, k2, k3, k4]
 
-def make_husky_bimanual_box_stacking_env():
+def make_husky_bimanual_box_stacking_env(skip_ik: bool = False):
     C = make_husky_base_config()
     floor = C.getFrame("table")
 
@@ -7130,6 +7407,9 @@ def make_husky_bimanual_box_stacking_env():
             break
 
     # C.view(True)
+
+    if skip_ik:
+        return C, [[], [], [], []]
 
     def compute_rearrangment(
         box, goal
@@ -7292,6 +7572,7 @@ def make_box_pile_env(
     view: bool = False,
     sequential: bool = False,
     collision_tolerance: float = 0.01,
+    skip_ik: bool = False,
 ):
     if sequential and compute_all_keyframes:
         raise ValueError("Sequential keyframes require one robot assignment per box")
@@ -7439,6 +7720,9 @@ def make_box_pile_env(
 
     if view:
         C.view(True)
+
+    if skip_ik:
+        return C, []
 
     keyframes = []
     ik_scene = ry.Config()
@@ -7780,7 +8064,9 @@ def make_box_pile_env(
 
     return C, keyframes
 
-def make_mobile_manip_with_small_stones_env(num_robots, wall_x=5, wall_z=5):
+def make_mobile_manip_with_small_stones_env(
+    num_robots, wall_x=5, wall_z=5, skip_ik: bool = False
+):
     C = ry.Config()
 
     table = (
@@ -7859,6 +8145,9 @@ def make_mobile_manip_with_small_stones_env(num_robots, wall_x=5, wall_z=5):
             ).setRelativePosition(goal_pos).setMass(0.1).setColor(
                 [color[0], color[1], color[2], 0.5]
             ).setContact(0).setJoint(ry.JT.rigid)
+
+    if skip_ik:
+        return C, {r: {} for r in robots}, []
 
     def compute_pick_and_place(c_tmp, box, goal, robot_prefix):
         ee = "gripper"
@@ -7984,7 +8273,9 @@ def make_mobile_manip_with_small_stones_env(num_robots, wall_x=5, wall_z=5):
 
     return C, keyframes, sequenced_keyframes
 
-def make_mobile_manip_env(num_robots=5, view: bool = False):
+def make_mobile_manip_env(
+    num_robots=5, view: bool = False, skip_ik: bool = False
+):
     C = ry.Config()
 
     table = (
@@ -8067,6 +8358,9 @@ def make_mobile_manip_env(num_robots=5, view: bool = False):
 
     if view:
         C.view(True)
+
+    if skip_ik:
+        return C, {r: [] for r in robots}
 
     def compute_pick_and_place(c_tmp, box, goal, robot_prefix):
         ee = "gripper"
@@ -8356,7 +8650,7 @@ def quaternion_from_z_to_target(target_z):
     return np.array([qw, qx, qy, qz])
 
 
-def make_strut_assembly_problem():
+def make_strut_assembly_problem(skip_ik: bool = False):
     C = ry.Config()
 
     C.addFrame("table").setPosition([0, 0, 0.0]).setShape(
@@ -8439,6 +8733,11 @@ def make_strut_assembly_problem():
             goals.append(goal_name)
 
         # C.view(True)
+
+    if skip_ik:
+        for obj in objects:
+            C.getFrame(obj).setPosition([0, 0, -2])
+        return C, robots, []
 
     def compute_pick_and_place(c_tmp, robot_prefix, box, goal):
         ee = "gripper"
@@ -8558,7 +8857,7 @@ def make_strut_assembly_problem():
 
     return C, robots, keyframes
 
-def make_strut_nccr_env():
+def make_strut_nccr_env(skip_ik: bool = False):
     from scipy.spatial.transform import Rotation as R
 
     def compute_quaternion_world_to_goal(x_g, y_g):
@@ -8666,6 +8965,11 @@ def make_strut_nccr_env():
             asssigned_robots.append("a0_" if obj["robot_id"] == "A" else "a1_")
 
     # C.view(True)
+
+    if skip_ik:
+        for obj in objects:
+            C.getFrame(obj).setPosition([0, 0, -2])
+        return C, robots, []
 
     def compute_rearrangement(c_tmp, robot_prefix, box, goal, gripper_type="vacuum"):
         # set everything but the current box to non-contact
@@ -8885,7 +9189,9 @@ def make_strut_nccr_env():
     return C, robots, keyframes
 
 
-def coop_tamp_architecture_env(assembly_name, robot_type="ur10", gripper_type="two_finger"):
+def coop_tamp_architecture_env(
+    assembly_name, robot_type="ur10", gripper_type="two_finger", skip_ik: bool = False
+):
     C = ry.Config()
     
     C.addFrame("table").setPosition([0, 0, 0.0]).setShape(
@@ -8982,6 +9288,11 @@ def coop_tamp_architecture_env(assembly_name, robot_type="ur10", gripper_type="t
             objects.append(obj_name)
 
             # C.view(True)
+
+    if skip_ik:
+        for obj in objects:
+            C.getFrame(obj).setPosition([0, 0, -2])
+        return C, robots, []
     
     def compute_rearrangment(c_tmp, robot_prefix, box, goal, gripper_type="vacuum"):
         # set everything but the current box to non-contact
@@ -9179,7 +9490,7 @@ def coop_tamp_architecture_env(assembly_name, robot_type="ur10", gripper_type="t
     return C, robots, keyframes
 
 
-def make_rai_dual_ur5_env():
+def make_rai_dual_ur5_env(skip_ik: bool = False):
     C = ry.Config()
 
     world = C.addFrame("world")
@@ -9207,6 +9518,9 @@ def make_rai_dual_ur5_env():
 
     start_config_rai = np.array([0, -.5, 1, .5, -1.57, 0])
     C.setJointState(np.concatenate([start_config_rai, start_config_rai]))
+
+    if skip_ik:
+        return C, [[], []]
 
     def compute_go_to_pose(robot_prefix,):
         robot_base = robot_prefix + "base"
@@ -9248,7 +9562,7 @@ def make_rai_dual_ur5_env():
 
     return C, [r1_pose, r2_pose]
 
-def make_rai_quad_ur5_env():
+def make_rai_quad_ur5_env(skip_ik: bool = False):
     C = ry.Config()
 
     world = C.addFrame("world")
@@ -9285,6 +9599,9 @@ def make_rai_quad_ur5_env():
 
     start_config_rai = np.array([0, -.5, 1, .5, -1.57, 0])
     C.setJointState(np.concatenate([start_config_rai, start_config_rai, start_config_rai, start_config_rai]))
+
+    if skip_ik:
+        return C, [[], [], [], []]
 
     def compute_go_to_pose(robot_prefix,):
         robot_base = robot_prefix + "base"
@@ -9581,7 +9898,7 @@ def solve_carrier_sorting_keyframes(C, gripper, target, initial, *, count=8,
                        f'keyframes for {gripper} at {target}')
 
 
-def make_ur5_mixed_assembly_env(num_layers=2, seed=31, obstacles=False):
+def make_ur5_mixed_assembly_env(num_layers=2, seed=31, obstacles=False, skip_ik: bool = False):
     """Two table-mounted UR5s assemble supports individually and beams together."""
     from scipy.optimize import least_squares
     if num_layers not in (1, 2):
@@ -9622,6 +9939,10 @@ def make_ur5_mixed_assembly_env(num_layers=2, seed=31, obstacles=False):
         operations.append(dict(object=obj, arms=[1, 2], target=target, offsets=[[-.30, 0, .06], [.30, 0, .06]]))
     originals = {op['object']: C.getFrame(op['object']).getPose().copy() for op in operations}
     C.setJointState(home)
+    if skip_ik:
+        scene = ry.Config()
+        scene.addConfigurationCopy(C)
+        return scene, []
     C.getJointState()
     lower, upper = C.getJointLimits()
     rng = np.random.default_rng(seed)

@@ -203,17 +203,24 @@ class rai_two_dim_circle_env(UnorderedButAssignedMixin, rai_env):
 
 @register("rai.unordered_single_agent_circle")
 class rai_two_dim_circle_single_agent(UnorderedButAssignedMixin, rai_env):
-    def __init__(self, agents_can_rotate=False):
-        self.C, keyframes = rai_config.make_random_two_dim_single_goal(
+    def __init__(self, agents_can_rotate=False, layout=None, skip_ik: bool = False):
+        self.C, keyframes, self._scene_layout = rai_config.make_random_two_dim_single_goal(
             num_agents=1,
             num_obstacles=0,
             agents_can_rotate=agents_can_rotate,
+            layout=layout,
+            skip_ik=skip_ik,
+            return_layout=True,
         )
         # self.C.view(True)
 
         self.robots = [f"a{i}" for i in range(1)]
 
         rai_env.__init__(self)
+        if skip_ik and layout is not None:
+            self.tasks = []
+            self.constraints = []
+            return
 
         state = self.C.getJointState()[self.robot_idx["a0"]]
 
@@ -263,14 +270,18 @@ class rai_two_dim_circle_single_agent(UnorderedButAssignedMixin, rai_env):
 
 @register("rai.unordered_box_reorientation")
 class rai_unordered_ur10_box_pile_cleanup_env(UnorderedButAssignedMixin, rai_env):
-    def __init__(self, num_boxes=6):
+    def __init__(self, num_boxes=6, skip_ik: bool = False):
         self.C, keyframes = rai_config.make_box_pile_env(
-            num_boxes=num_boxes, random_orientation=False
+            num_boxes=num_boxes, random_orientation=False, skip_ik=skip_ik
         )
 
         self.robots = ["a1_", "a2_"]
 
         rai_env.__init__(self)
+        if skip_ik:
+            self.tasks = []
+            self.constraints = []
+            return
 
         self.manipulating_env = True
 

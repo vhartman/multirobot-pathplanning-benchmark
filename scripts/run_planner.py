@@ -63,9 +63,18 @@ def main():
     # parser = argparse.ArgumentParser(description="Planner runner")
     parser = ArgumentParser(description="Planner runner")
 
-    parser.add_argument("env", nargs="?", default="default", help="env to show")
+    parser.add_argument("env", nargs="?", default="default",
+                        help="Registered environment name or path to a saved problem snapshot .json")
     parser.add_argument("--env-kwargs", type=environment_kwargs, default={},
                         help='Environment constructor options as JSON, e.g. {"assets": "/path/to/roboballet", "objects": 4}')
+    parser.add_argument("--instance-seed", type=int, default=0,
+                        help="Isolated RNG seed for environment/instance generation (distinct from planner --seed)")
+    parser.add_argument("--backend", choices=["rai", "comotion", "mujoco"], default=None,
+                        help="Optional target collision backend (converts from source backend)")
+    parser.add_argument("--save-snapshot", type=str, default=None,
+                        help="Export a reproducible problem snapshot JSON to this path before planning")
+    parser.add_argument("--allow-scene-drift", action="store_true",
+                        help="Warn instead of failing when loading a snapshot whose scene fingerprint changed")
     parser.add_argument(
         "--optimize",
         action="store_true",
@@ -159,16 +168,28 @@ def main():
     if args.num_iters is not None and args.max_time is not None:
         raise ValueError("Cannot specify both num_iters and max_time.")
 
+    env = get_env_by_name(
+        args.env,
+        instance_seed=args.instance_seed,
+        backend=args.backend,
+        allow_scene_drift=args.allow_scene_drift,
+        **args.env_kwargs,
+    )
+    if not str(args.env).endswith(".json"):
+        env.cost_reduction = args.cost_reduction
+        env.cost_metric = args.per_agent_cost_function
+        if args.cost_space == "workspace":
+            from multi_robot_multi_goal_planning.problems.costs import make_cost
+            env.cost = make_cost(env, dict(type="workspace", frames=args.workspace_frames,
+                                          reduction=args.cost_reduction, resolution=args.cost_resolution))
+
+    if args.save_snapshot:
+        from multi_robot_multi_goal_planning.problems.serialization import save_snapshot
+        saved_path = save_snapshot(env, args.save_snapshot)
+        print(f"Saved problem snapshot to {saved_path}")
+
     np.random.seed(args.seed)
     random.seed(args.seed)
-
-    env = get_env_by_name(args.env, **args.env_kwargs)
-    env.cost_reduction = args.cost_reduction
-    env.cost_metric = args.per_agent_cost_function
-    if args.cost_space == "workspace":
-        from multi_robot_multi_goal_planning.problems.costs import make_cost
-        env.cost = make_cost(env, dict(type="workspace", frames=args.workspace_frames,
-                                      reduction=args.cost_reduction, resolution=args.cost_resolution))
 
     # env.show()
 

@@ -81,15 +81,19 @@ from ...core.registry import register
     ("rai.simple_no_rot", {"agents_can_rotate": False}),
 ])
 class rai_two_dim_env(SequenceMixin, rai_env):
-    def __init__(self, agents_can_rotate=True):
+    def __init__(self, agents_can_rotate=True, skip_ik: bool = False):
         self.C, keyframes = rai_config.make_2d_rai_env(
-            agents_can_rotate=agents_can_rotate
+            agents_can_rotate=agents_can_rotate, skip_ik=skip_ik
         )
         # self.C.view(True)
 
         self.robots = ["a1", "a2"]
 
         rai_env.__init__(self)
+        if skip_ik:
+            self.tasks = []
+            self.constraints = []
+            return
 
         self.tasks = [
             # r1
@@ -301,15 +305,19 @@ class rai_two_dim_env_no_obs_three_agents(SequenceMixin, rai_env):
 
 @register("rai.single_agent_mover")
 class rai_two_dim_single_agent_neighbourhood(SequenceMixin, rai_env):
-    def __init__(self):
+    def __init__(self, skip_ik: bool = False):
         self.C, keyframes = rai_config.make_single_agent_mover_env(
-            num_goals=50, view=False
+            num_goals=50, view=False, skip_ik=skip_ik
         )
         # self.C.view(True)
 
         self.robots = ["a1"]
 
         rai_env.__init__(self)
+        if skip_ik:
+            self.tasks = []
+            self.constraints = []
+            return
 
         self.manipulating_env = True
 
@@ -354,13 +362,17 @@ class rai_two_dim_single_agent_neighbourhood(SequenceMixin, rai_env):
 
 
 class rai_two_dim_simple_manip_base(rai_env):
-    def __init__(self):
-        self.C, keyframes = rai_config.make_piano_mover_env()
+    def __init__(self, skip_ik: bool = False):
+        self.C, keyframes = rai_config.make_piano_mover_env(skip_ik=skip_ik)
         # self.C.view(True)
 
         self.robots = ["a1", "a2"]
 
         rai_env.__init__(self)
+        if skip_ik:
+            self.tasks = []
+            self.constraints = []
+            return
 
         self.manipulating_env = True
 
@@ -423,8 +435,10 @@ class rai_two_dim_simple_manip_base(rai_env):
 # best sum-cost sol: 5.922
 @register("rai.piano")
 class rai_two_dim_simple_manip(SequenceMixin, rai_two_dim_simple_manip_base):
-    def __init__(self):
-        rai_two_dim_simple_manip_base.__init__(self)
+    def __init__(self, skip_ik: bool = False):
+        rai_two_dim_simple_manip_base.__init__(self, skip_ik=skip_ik)
+        if skip_ik:
+            return
 
         self.sequence = self._make_sequence_from_names(
             ["a2_pick", "a1_pick", "a2_place", "a1_place", "terminal"]
@@ -437,8 +451,10 @@ class rai_two_dim_simple_manip(SequenceMixin, rai_two_dim_simple_manip_base):
 
 @register("rai.dep_piano")
 class rai_two_dim_simple_manip_dependency_graph(DependencyGraphMixin, rai_two_dim_simple_manip_base):
-    def __init__(self):
-        rai_two_dim_simple_manip_base.__init__(self)
+    def __init__(self, skip_ik: bool = False):
+        rai_two_dim_simple_manip_base.__init__(self, skip_ik=skip_ik)
+        if skip_ik:
+            return
 
         self.graph = DependencyGraph()
         self.graph.add_dependency("a1_place", "a1_pick")
@@ -455,13 +471,17 @@ class rai_two_dim_simple_manip_dependency_graph(DependencyGraphMixin, rai_two_di
 
 
 class rai_two_dim_handover_base(rai_env):
-    def __init__(self, make_goal_set=False):
-        self.C, keyframes = rai_config.make_two_dim_handover()
+    def __init__(self, make_goal_set=False, skip_ik: bool = False):
+        self.C, keyframes = rai_config.make_two_dim_handover(skip_ik=skip_ik)
         # self.C.view(True)
 
         self.robots = ["a1", "a2"]
 
         rai_env.__init__(self)
+        if skip_ik:
+            self.tasks = []
+            self.constraints = []
+            return
 
         self.manipulating_env = True
 
@@ -547,8 +567,10 @@ class rai_two_dim_handover_base(rai_env):
 # best cost found for sum-cost is 25.28
 @register("rai.2d_handover")
 class rai_two_dim_handover(SequenceMixin, rai_two_dim_handover_base):
-    def __init__(self):
-        rai_two_dim_handover_base.__init__(self)
+    def __init__(self, skip_ik: bool = False):
+        rai_two_dim_handover_base.__init__(self, skip_ik=skip_ik)
+        if skip_ik:
+            return
 
         # self.export_tasks("2d_handover_tasks.txt")
 
@@ -570,8 +592,10 @@ class rai_two_dim_handover(SequenceMixin, rai_two_dim_handover_base):
 
 @register("rai.dep_2d_handover")
 class rai_two_dim_handover_dependency_graph(DependencyGraphMixin, rai_two_dim_handover_base):
-    def __init__(self):
-        rai_two_dim_handover_base.__init__(self)
+    def __init__(self, skip_ik: bool = False):
+        rai_two_dim_handover_base.__init__(self, skip_ik=skip_ik)
+        if skip_ik:
+            return
 
         self.graph = DependencyGraph()
         self.graph.add_dependency("handover", "a1_pick_obj1")
@@ -601,19 +625,32 @@ class rai_two_dim_handover_dependency_graph(DependencyGraphMixin, rai_two_dim_ha
 ])
 class rai_random_two_dim(SequenceMixin, rai_env):
     def __init__(
-        self, num_robots=3, num_goals=4, num_obstacles=10, agents_can_rotate=True
+        self,
+        num_robots=3,
+        num_goals=4,
+        num_obstacles=10,
+        agents_can_rotate=True,
+        layout=None,
+        skip_ik: bool = False,
     ):
-        self.C, keyframes = rai_config.make_random_two_dim(
+        self.C, keyframes, self._scene_layout = rai_config.make_random_two_dim(
             num_agents=num_robots,
             num_goals=num_goals,
             num_obstacles=num_obstacles,
             agents_can_rotate=agents_can_rotate,
+            layout=layout,
+            skip_ik=skip_ik,
+            return_layout=True,
         )
         # self.C.view(True)
 
         self.robots = [f"a{i}" for i in range(num_robots)]
 
         rai_env.__init__(self)
+        if skip_ik and layout is not None:
+            self.tasks = []
+            self.constraints = []
+            return
 
         self.tasks = []
         self.sequence = []
@@ -702,13 +739,17 @@ class rai_alternative_hallway_two_dim_dependency_graph(DependencyGraphMixin, rai
 
 
 class rai_two_dim_three_agent_env_base(rai_env):
-    def __init__(self):
-        self.C, keyframes = rai_config.make_2d_rai_env_3_agents()
+    def __init__(self, skip_ik: bool = False):
+        self.C, keyframes = rai_config.make_2d_rai_env_3_agents(skip_ik=skip_ik)
         # self.C.view(True)
 
         self.robots = ["a1", "a2", "a3"]
 
         rai_env.__init__(self)
+        if skip_ik:
+            self.tasks = []
+            self.constraints = []
+            return
 
         self.tasks = [
             # a1
@@ -747,8 +788,10 @@ class rai_two_dim_three_agent_env_base(rai_env):
 # best max-cost: 6.56
 @register("rai.three_agents")
 class rai_two_dim_three_agent_env(SequenceMixin, rai_two_dim_three_agent_env_base):
-    def __init__(self):
-        rai_two_dim_three_agent_env_base.__init__(self)
+    def __init__(self, skip_ik: bool = False):
+        rai_two_dim_three_agent_env_base.__init__(self, skip_ik=skip_ik)
+        if skip_ik:
+            return
 
         self.sequence = self._make_sequence_from_names(
             [
@@ -765,8 +808,10 @@ class rai_two_dim_three_agent_env(SequenceMixin, rai_two_dim_three_agent_env_bas
 
 @register("rai.dep_three_agent_many_goals")
 class rai_two_dim_three_agent_env_dependency_graph(DependencyGraphMixin, rai_two_dim_three_agent_env_base):
-    def __init__(self):
-        rai_two_dim_three_agent_env_base.__init__(self)
+    def __init__(self, skip_ik: bool = False):
+        rai_two_dim_three_agent_env_base.__init__(self, skip_ik=skip_ik)
+        if skip_ik:
+            return
 
         self.graph = DependencyGraph()
         self.graph.add_dependency("a1_goal_2", "a1_goal_1")
@@ -785,12 +830,16 @@ class rai_two_dim_three_agent_env_dependency_graph(DependencyGraphMixin, rai_two
 
 # TODO: this is messy (currrently pick/place without actual manip)
 class rai_dual_ur10_arm_env(SequenceMixin, rai_env):
-    def __init__(self):
-        self.C, self.keyframes = rai_config.make_box_sorting_env()
+    def __init__(self, skip_ik: bool = False):
+        self.C, self.keyframes = rai_config.make_box_sorting_env(skip_ik=skip_ik)
 
         self.robots = ["a1", "a2"]
 
         rai_env.__init__(self)
+        if skip_ik:
+            self.tasks = []
+            self.constraints = []
+            return
 
         self.tasks = [
             # a1
@@ -828,16 +877,24 @@ class rai_dual_ur10_arm_env(SequenceMixin, rai_env):
 @register("rai.triple_waypoints")
 class rai_multi_panda_arm_waypoint_env(SequenceMixin, rai_env):
     def __init__(
-        self, num_robots: int = 3, num_waypoints: int = 6, shuffle_goals: bool = False
+        self,
+        num_robots: int = 3,
+        num_waypoints: int = 6,
+        shuffle_goals: bool = False,
+        skip_ik: bool = False,
     ):
         self.C, keyframes = rai_config.make_panda_waypoint_env(
-            num_robots=num_robots, num_waypoints=num_waypoints
+            num_robots=num_robots, num_waypoints=num_waypoints, skip_ik=skip_ik
         )
 
         self.robots = ["a0", "a1", "a2"]
         self.robots = self.robots[:num_robots]
 
         rai_env.__init__(self)
+        if skip_ik:
+            self.tasks = []
+            self.constraints = []
+            return
 
         self.tasks = []
 
@@ -881,14 +938,24 @@ class rai_multi_panda_arm_waypoint_env(SequenceMixin, rai_env):
     ("rai.simplified_welding", {"num_robots": 2, "num_pts": 2}),
 ])
 class rai_quadruple_ur10_arm_spot_welding_env(SequenceMixin, rai_env):
-    def __init__(self, num_robots=4, num_pts: int = 6, shuffle_goals: bool = False):
+    def __init__(
+        self,
+        num_robots=4,
+        num_pts: int = 6,
+        shuffle_goals: bool = False,
+        skip_ik: bool = False,
+    ):
         self.C, keyframes = rai_config.make_welding_env(
-            num_robots=num_robots, view=False, num_pts=num_pts
+            num_robots=num_robots, view=False, num_pts=num_pts, skip_ik=skip_ik
         )
 
         self.robots = ["a1", "a2", "a3", "a4"][:num_robots]
 
         rai_env.__init__(self)
+        if skip_ik:
+            self.tasks = []
+            self.constraints = []
+            return
 
         self.tasks = []
 
@@ -929,14 +996,18 @@ class rai_quadruple_ur10_arm_spot_welding_env(SequenceMixin, rai_env):
     ("rai.multi_welding", {}),
 ])
 class rai_ur10_arm_multi_spot_welding_env(SequenceMixin, rai_env):
-    def __init__(self, num_pts: int = 3):
+    def __init__(self, num_pts: int = 3, skip_ik: bool = False):
         self.C, keyframes = rai_config.make_multi_welding_env(
-            view=False, num_pts_per_robot=num_pts
+            view=False, num_pts_per_robot=num_pts, skip_ik=skip_ik
         )
 
         self.robots = ["a1", "a2", "a3"]
 
         rai_env.__init__(self)
+        if skip_ik:
+            self.tasks = []
+            self.constraints = []
+            return
         self.manipulating_env = True
 
         self.tasks = []
@@ -980,14 +1051,18 @@ class rai_ur10_arm_multi_spot_welding_env(SequenceMixin, rai_env):
     ("rai.flex_assembly_bottom_float", {"floating_ee": True, "bottom": True}),
 ])
 class rai_ur10_arm_flex_assembly_env(SequenceMixin, rai_env):
-    def __init__(self, floating_ee=False, bottom=False):
+    def __init__(self, floating_ee=False, bottom=False, skip_ik: bool = False):
         self.C, keyframes = rai_config.make_flex_assembly(
-            floating_ee=floating_ee, bottom_cubes=bottom, view=False
+            floating_ee=floating_ee, bottom_cubes=bottom, view=False, skip_ik=skip_ik
         )
 
         self.robots = ["a1", "a2", "a3"]
 
         rai_env.__init__(self)
+        if skip_ik:
+            self.tasks = []
+            self.constraints = []
+            return
         self.manipulating_env = True
 
         self.tasks = []
@@ -1037,14 +1112,18 @@ class rai_ur10_arm_flex_assembly_env(SequenceMixin, rai_env):
     ("rai.dep_flex_assembly", {}),
 ])
 class rai_ur10_arm_flex_assembly_env(DependencyGraphMixin, rai_env):
-    def __init__(self, num_pts: int = 3):
+    def __init__(self, num_pts: int = 3, skip_ik: bool = False):
         self.C, keyframes = rai_config.make_flex_assembly(
-            view=False
+            view=False, skip_ik=skip_ik
         )
 
         self.robots = ["a1", "a2", "a3"]
 
         rai_env.__init__(self)
+        if skip_ik:
+            self.tasks = []
+            self.constraints = []
+            return
         self.manipulating_env = True
 
         self.tasks = []
@@ -1104,12 +1183,16 @@ class rai_ur10_arm_flex_assembly_env(DependencyGraphMixin, rai_env):
     ("rai.eggcartons_five", {"num_boxes": 5}),
 ])
 class rai_ur10_arm_egg_carton_env(SequenceMixin, rai_env):
-    def __init__(self, num_boxes: int = 9):
-        self.C, keyframes = rai_config.make_egg_carton_env(num_boxes)
+    def __init__(self, num_boxes: int = 9, skip_ik: bool = False):
+        self.C, keyframes = rai_config.make_egg_carton_env(num_boxes, skip_ik=skip_ik)
 
         self.robots = ["a1_", "a2_"]
 
         rai_env.__init__(self)
+        if skip_ik:
+            self.tasks = []
+            self.constraints = []
+            return
 
         self.manipulating_env = True
 
@@ -1169,8 +1252,10 @@ class rai_ur10_arm_egg_carton_env(SequenceMixin, rai_env):
 
 @register("rai.box_sorting")
 class rai_ur10_arm_pick_and_place_env(rai_dual_ur10_arm_env):
-    def __init__(self):
-        super().__init__()
+    def __init__(self, skip_ik: bool = False):
+        super().__init__(skip_ik=skip_ik)
+        if skip_ik:
+            return
 
         self.manipulating_env = True
 
@@ -1234,12 +1319,16 @@ class rai_ur10_arm_pick_and_place_env(rai_dual_ur10_arm_env):
 # best max cost: 9.24
 @register("rai.handover")
 class rai_ur10_handover_env(SequenceMixin, rai_env):
-    def __init__(self):
-        self.C, keyframes = rai_config.make_handover_env()
+    def __init__(self, skip_ik: bool = False):
+        self.C, keyframes = rai_config.make_handover_env(skip_ik=skip_ik)
 
         self.robots = ["a1", "a2"]
 
         rai_env.__init__(self)
+        if skip_ik:
+            self.tasks = []
+            self.constraints = []
+            return
 
         self.manipulating_env = True
 
@@ -1283,16 +1372,20 @@ class rai_ur10_handover_env(SequenceMixin, rai_env):
         self._set_default_safe_pose()
 
 class rai_ur10_arm_bottle_env_base(rai_env):
-    def __init__(self, num_bottles=2):
+    def __init__(self, num_bottles=2, skip_ik: bool = False):
         assert num_bottles in [1,2]
 
-        self.C, keyframes = rai_config.make_bottle_insertion()
+        self.C, keyframes = rai_config.make_bottle_insertion(skip_ik=skip_ik)
 
         self.robots = ["a0", "a1"]
 
         rai_env.__init__(self)
 
         self.manipulating_env = True
+        if skip_ik:
+            self.tasks = []
+            self.constraints = []
+            return
 
         self.tasks = [
             Task(
@@ -1377,8 +1470,10 @@ class rai_ur10_arm_bottle_env_base(rai_env):
     ("rai.bottles_single", {"num_bottles": 1}),
 ])
 class rai_ur10_arm_bottle_env(SequenceMixin, rai_ur10_arm_bottle_env_base):
-    def __init__(self, num_bottles=2):
-        rai_ur10_arm_bottle_env_base.__init__(self, num_bottles)
+    def __init__(self, num_bottles=2, skip_ik: bool = False):
+        rai_ur10_arm_bottle_env_base.__init__(self, num_bottles, skip_ik=skip_ik)
+        if skip_ik:
+            return
 
         if num_bottles == 2:
             self.sequence = self._make_sequence_from_names(
@@ -1415,8 +1510,10 @@ class rai_ur10_arm_bottle_env(SequenceMixin, rai_ur10_arm_bottle_env_base):
     ("rai.dep_bottles_single", {"num_bottles": 1}),
 ])
 class rai_ur10_arm_bottle_dep_env(DependencyGraphMixin, rai_ur10_arm_bottle_env_base):
-    def __init__(self, num_bottles=2):
-        rai_ur10_arm_bottle_env_base.__init__(self, num_bottles)
+    def __init__(self, num_bottles=2, skip_ik: bool = False):
+        rai_ur10_arm_bottle_env_base.__init__(self, num_bottles, skip_ik=skip_ik)
+        if skip_ik:
+            return
 
         
         if num_bottles == 2:
@@ -1455,17 +1552,21 @@ class rai_ur10_arm_bottle_dep_env(DependencyGraphMixin, rai_ur10_arm_bottle_env_
     ("rai.crl_two_robots", {"num_robots": 2, "logo": True}),
 ])
 class rai_ur10_arm_box_rearrangement_env(SequenceMixin, rai_env):
-    def __init__(self, num_robots=2, num_boxes=9, logo: bool = False):
+    def __init__(self, num_robots=2, num_boxes=9, logo: bool = False, skip_ik: bool = False):
         if not logo:
             self.C, actions, self.robots = rai_config.make_box_rearrangement_env(
-                num_boxes=num_boxes, num_robots=num_robots
+                num_boxes=num_boxes, num_robots=num_robots, skip_ik=skip_ik
             )
         else:
             self.C, actions, self.robots = rai_config.make_crl_logo_rearrangement_env(
-                num_robots=num_robots
+                num_robots=num_robots, skip_ik=skip_ik
             )
 
         rai_env.__init__(self)
+        if skip_ik:
+            self.tasks = []
+            self.constraints = []
+            return
 
         self.manipulating_env = True
 
@@ -1593,19 +1694,29 @@ class rai_ur10_arm_box_rearrangement_env(SequenceMixin, rai_env):
     ("rai.box_reorientation_multi_handover", {"make_many_handover_poses": True}),
 ])
 class rai_ur10_box_pile_cleanup_env(SequenceMixin, rai_env):
-    def __init__(self, num_boxes=9, make_many_handover_poses: bool = False):
+    def __init__(
+        self,
+        num_boxes=9,
+        make_many_handover_poses: bool = False,
+        skip_ik: bool = False,
+    ):
         if not make_many_handover_poses:
             self.C, keyframes = rai_config.make_box_pile_env(
-                num_boxes=num_boxes, sequential=True)
+                num_boxes=num_boxes, sequential=True, skip_ik=skip_ik
+            )
         else:
             self.C, keyframes = rai_config.make_box_pile_env(
                 num_boxes=num_boxes, compute_multiple_keyframes=make_many_handover_poses,
-                sequential=True,
+                sequential=True, skip_ik=skip_ik,
             )
 
         self.robots = ["a1_", "a2_"]
 
         rai_env.__init__(self)
+        if skip_ik:
+            self.tasks = []
+            self.constraints = []
+            return
 
         self.manipulating_env = True
 
@@ -1701,17 +1812,30 @@ class rai_ur10_box_pile_cleanup_env(SequenceMixin, rai_env):
     ("rai.dep_box_reorientation_handover_set", {"make_many_handover_poses": True}),
 ])
 class rai_ur10_box_pile_cleanup_env_dep(DependencyGraphMixin, rai_env):
-    def __init__(self, num_boxes=9, make_many_handover_poses: bool = False):
+    def __init__(
+        self,
+        num_boxes=9,
+        make_many_handover_poses: bool = False,
+        skip_ik: bool = False,
+    ):
         if not make_many_handover_poses:
-            self.C, keyframes = rai_config.make_box_pile_env(num_boxes=num_boxes)
+            self.C, keyframes = rai_config.make_box_pile_env(
+                num_boxes=num_boxes, skip_ik=skip_ik
+            )
         else:
             self.C, keyframes = rai_config.make_box_pile_env(
-                num_boxes=num_boxes, compute_multiple_keyframes=make_many_handover_poses
+                num_boxes=num_boxes,
+                compute_multiple_keyframes=make_many_handover_poses,
+                skip_ik=skip_ik,
             )
 
         self.robots = ["a1_", "a2_"]
 
         rai_env.__init__(self)
+        if skip_ik:
+            self.tasks = []
+            self.constraints = []
+            return
 
         self.manipulating_env = True
 
@@ -1864,12 +1988,16 @@ class rai_ur10_box_pile_cleanup_env_dep(DependencyGraphMixin, rai_env):
 
 @register("rai.pyramid")
 class rai_ur10_arm_box_pyramid_appearing_parts(SequenceMixin, rai_env):
-    def __init__(self, num_robots=4, num_boxes: int = 6):
+    def __init__(self, num_robots=4, num_boxes: int = 6, skip_ik: bool = False):
         self.C, keyframes, self.robots = rai_config.make_pyramid_env(
-            num_robots, num_boxes, view=False
+            num_robots, num_boxes, view=False, skip_ik=skip_ik
         )
 
         rai_env.__init__(self)
+        if skip_ik:
+            self.tasks = []
+            self.constraints = []
+            return
 
         self.manipulating_env = True
 
@@ -1919,12 +2047,16 @@ class rai_ur10_arm_box_pyramid_appearing_parts(SequenceMixin, rai_env):
     ("rai.box_stacking_one_robot", {"num_robots": 1, "num_boxes": 2}),
 ])
 class rai_ur10_arm_box_stack_env(SequenceMixin, rai_env):
-    def __init__(self, num_robots=4, num_boxes: int = 8, robot_type="ur10"):
+    def __init__(self, num_robots=4, num_boxes: int = 8, robot_type="ur10", skip_ik: bool = False):
         self.C, keyframes, self.robots = rai_config.make_box_stacking_env(
-            num_robots, num_boxes, robot_types=robot_type
+            num_robots, num_boxes, robot_types=robot_type, skip_ik=skip_ik
         )
 
         rai_env.__init__(self)
+        if skip_ik:
+            self.tasks = []
+            self.constraints = []
+            return
 
         self.manipulating_env = True
 
@@ -1972,11 +2104,21 @@ class rai_ur10_arm_box_stack_env(SequenceMixin, rai_env):
     ("rai.isolated_box_stacking_one_robot", {"num_robots": 1, "num_boxes": 2}),
 ])
 class rai_isolated_arm_box_stack_env(SequenceMixin, rai_env):
-    def __init__(self, num_robots=8, num_boxes: int = 4, robot_type="ur10"):
+    def __init__(
+        self,
+        num_robots=8,
+        num_boxes: int = 4,
+        robot_type="ur10",
+        skip_ik: bool = False,
+    ):
         self.C, keyframes, self.robots, _ = rai_config.make_isolated_box_stacking_env(
-            num_robots, num_boxes, robot_types=robot_type
+            num_robots, num_boxes, robot_types=robot_type, skip_ik=skip_ik
         )
         rai_env.__init__(self)
+        if skip_ik:
+            self.tasks = []
+            self.constraints = []
+            return
 
         self.manipulating_env = True
 
@@ -2022,15 +2164,19 @@ class rai_isolated_arm_box_stack_env(SequenceMixin, rai_env):
     ("rai.dep_box_stacking_three_robots", {"num_robots": 3}),
 ])
 class rai_ur10_arm_box_stack_env_dep(DependencyGraphMixin, rai_env):
-    def __init__(self, num_robots=4, num_boxes: int = 8):
+    def __init__(self, num_robots=4, num_boxes: int = 8, skip_ik: bool = False):
         np.random.seed(1)
         random.seed(2)
 
         self.C, keyframes, self.robots = rai_config.make_box_stacking_env(
-            num_robots, num_boxes
+            num_robots, num_boxes, skip_ik=skip_ik
         )
 
         rai_env.__init__(self)
+        if skip_ik:
+            self.tasks = []
+            self.constraints = []
+            return
 
         self.manipulating_env = True
 
@@ -2088,12 +2234,18 @@ class rai_ur10_arm_box_stack_env_dep(DependencyGraphMixin, rai_env):
 
 @register("rai.static_fr3_simple_sorting")
 class rai_static_fr3_env(SequenceMixin, rai_env):
-    def __init__(self):
-        self.C, a1_keyframes, a2_keyframes = rai_config.make_static_fr3_duo_config()
+    def __init__(self, skip_ik: bool = False):
+        self.C, a1_keyframes, a2_keyframes = rai_config.make_static_fr3_duo_config(
+            skip_ik=skip_ik
+        )
 
         self.robots = ["a1_right", "a2_left"]
 
         rai_env.__init__(self)
+        if skip_ik:
+            self.tasks = []
+            self.constraints = []
+            return
         self.manipulating_env = True
 
         home_pose = self.C.getJointState()
@@ -2147,12 +2299,18 @@ class rai_static_fr3_env(SequenceMixin, rai_env):
     ("rai.mobile_wall_two", {"num_robots": 2}),
 ])
 class rai_mobile_manip_wall(SequenceMixin, rai_env):
-    def __init__(self, num_robots=4):
-        self.C, keyframes = rai_config.make_mobile_manip_env(num_robots)
+    def __init__(self, num_robots=4, skip_ik: bool = False):
+        self.C, keyframes = rai_config.make_mobile_manip_env(
+            num_robots, skip_ik=skip_ik
+        )
 
         self.robots = [k for k in keyframes]
 
         rai_env.__init__(self)
+        if skip_ik:
+            self.tasks = []
+            self.constraints = []
+            return
 
         self.manipulating_env = True
 
@@ -2208,12 +2366,18 @@ class rai_mobile_manip_wall(SequenceMixin, rai_env):
     ("rai.dep_mobile_wall_single", {"num_robots": 1}),
 ])
 class rai_mobile_manip_wall_dep(DependencyGraphMixin, rai_env):
-    def __init__(self, num_robots=3):
-        self.C, keyframes = rai_config.make_mobile_manip_env(num_robots)
+    def __init__(self, num_robots=3, skip_ik: bool = False):
+        self.C, keyframes = rai_config.make_mobile_manip_env(
+            num_robots, skip_ik=skip_ik
+        )
 
         self.robots = [k for k in keyframes]
 
         rai_env.__init__(self)
+        if skip_ik:
+            self.tasks = []
+            self.constraints = []
+            return
 
         self.manipulating_env = True
 
@@ -2279,12 +2443,20 @@ class rai_mobile_manip_wall_dep(DependencyGraphMixin, rai_env):
     ("rai.mobile_wall_small", {"num_robots": 6}),
 ])
 class rai_mobile_manip_wall(SequenceMixin, rai_env):
-    def __init__(self, num_robots=4, wall_x = 4, wall_z = 3):
-        self.C, keyframes, sequenced_keyframes = rai_config.make_mobile_manip_with_small_stones_env(num_robots, wall_x, wall_z)
+    def __init__(self, num_robots=4, wall_x=4, wall_z=3, skip_ik: bool = False):
+        self.C, keyframes, sequenced_keyframes = (
+            rai_config.make_mobile_manip_with_small_stones_env(
+                num_robots, wall_x, wall_z, skip_ik=skip_ik
+            )
+        )
 
         self.robots = [k for k in keyframes]
 
         rai_env.__init__(self)
+        if skip_ik:
+            self.tasks = []
+            self.constraints = []
+            return
 
         self.manipulating_env = True
         
@@ -2334,10 +2506,16 @@ class rai_mobile_manip_wall(SequenceMixin, rai_env):
 
 @register("rai.mobile_strut")
 class rai_mobile_strut_assembly_env(SequenceMixin, rai_env):
-    def __init__(self):
-        self.C, self.robots, keyframes = rai_config.make_strut_assembly_problem()
+    def __init__(self, skip_ik: bool = False):
+        self.C, self.robots, keyframes = rai_config.make_strut_assembly_problem(
+            skip_ik=skip_ik
+        )
 
         rai_env.__init__(self)
+        if skip_ik:
+            self.tasks = []
+            self.constraints = []
+            return
 
         self.manipulating_env = True
 
@@ -2377,10 +2555,14 @@ class rai_mobile_strut_assembly_env(SequenceMixin, rai_env):
 
 @register("rai.strut_assembly")
 class rai_abb_arm_strut_assembly_env(SequenceMixin, rai_env):
-    def __init__(self):
-        self.C, self.robots, keyframes = rai_config.make_strut_nccr_env()
+    def __init__(self, skip_ik: bool = False):
+        self.C, self.robots, keyframes = rai_config.make_strut_nccr_env(skip_ik=skip_ik)
 
         rai_env.__init__(self)
+        if skip_ik:
+            self.tasks = []
+            self.constraints = []
+            return
 
         self.manipulating_env = True
 
@@ -2425,10 +2607,16 @@ class rai_abb_arm_strut_assembly_env(SequenceMixin, rai_env):
     ("rai.extreme_beam_test", {"assembly_name": "extreme_beam_test"}),
 ])
 class rai_coop_tamp_architecture(SequenceMixin, rai_env):
-    def __init__(self, assembly_name):
-        self.C, self.robots, keyframes = rai_config.coop_tamp_architecture_env(assembly_name=assembly_name)
+    def __init__(self, assembly_name, skip_ik: bool = False):
+        self.C, self.robots, keyframes = rai_config.coop_tamp_architecture_env(
+            assembly_name=assembly_name, skip_ik=skip_ik
+        )
 
         rai_env.__init__(self)
+        if skip_ik:
+            self.tasks = []
+            self.constraints = []
+            return
 
         self.manipulating_env = True
 
@@ -2467,11 +2655,15 @@ class rai_coop_tamp_architecture(SequenceMixin, rai_env):
 
 @register("rai.dual_ur5")
 class rai_dual_ur5(SequenceMixin, rai_env):
-    def __init__(self, num_repetitions: int = 2):
-        self.C, [r1_pose, r2_pose] = rai_config.make_rai_dual_ur5_env()
+    def __init__(self, num_repetitions: int = 2, skip_ik: bool = False):
+        self.C, [r1_pose, r2_pose] = rai_config.make_rai_dual_ur5_env(skip_ik=skip_ik)
 
         self.robots = ["a1", "a2"]
         rai_env.__init__(self)
+        if skip_ik:
+            self.tasks = []
+            self.constraints = []
+            return
 
         home_pose = self.C.getJointState()
 
@@ -2505,11 +2697,17 @@ class rai_dual_ur5(SequenceMixin, rai_env):
 
 @register("rai.quad_ur5")
 class rai_quad_ur5(SequenceMixin, rai_env):
-    def __init__(self, num_repetitions: int = 2):
-        self.C, [r1_pose, r2_pose, r3_pose, r4_pose] = rai_config.make_rai_quad_ur5_env()
+    def __init__(self, num_repetitions: int = 2, skip_ik: bool = False):
+        self.C, [r1_pose, r2_pose, r3_pose, r4_pose] = rai_config.make_rai_quad_ur5_env(
+            skip_ik=skip_ik
+        )
 
         self.robots = ["a1", "a2", "a3", "a4"]
         rai_env.__init__(self)
+        if skip_ik:
+            self.tasks = []
+            self.constraints = []
+            return
 
         home_pose = self.C.getJointState()
 

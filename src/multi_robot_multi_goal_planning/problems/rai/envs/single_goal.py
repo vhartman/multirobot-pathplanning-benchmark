@@ -21,13 +21,19 @@ from ...core.registry import register
     ("rai.two_dim_single_goal_no_rot", {"agents_can_rotate": False}),
 ])
 class rai_two_dim_env(SequenceMixin, rai_env):
-    def __init__(self, agents_can_rotate=True):
-        self.C, keyframes = make_2d_rai_env(agents_can_rotate=agents_can_rotate)
+    def __init__(self, agents_can_rotate=True, skip_ik: bool = False):
+        self.C, keyframes = make_2d_rai_env(
+            agents_can_rotate=agents_can_rotate, skip_ik=skip_ik
+        )
         # self.C.view(True)
 
         self.robots = ["a1", "a2"]
 
         rai_env.__init__(self)
+        if skip_ik:
+            self.tasks = []
+            self.constraints = []
+            return
 
         self.tasks = [
             Task(
@@ -57,17 +63,30 @@ class rai_two_dim_env(SequenceMixin, rai_env):
     ("rai.random_2d_single_goal_no_rot", {"agents_can_rotate": False}),
 ])
 class rai_random_two_dim(SequenceMixin, rai_env):
-    def __init__(self, num_robots=3, agents_can_rotate=False):
-        self.C, keyframes = make_random_two_dim_single_goal(
+    def __init__(
+        self,
+        num_robots=3,
+        agents_can_rotate=False,
+        layout=None,
+        skip_ik: bool = False,
+    ):
+        self.C, keyframes, self._scene_layout = make_random_two_dim_single_goal(
             num_agents=num_robots,
             num_obstacles=10,
             agents_can_rotate=agents_can_rotate,
+            layout=layout,
+            skip_ik=skip_ik,
+            return_layout=True,
         )
         # self.C.view(True)
 
         self.robots = [f"a{i}" for i in range(num_robots)]
 
         rai_env.__init__(self)
+        if skip_ik and layout is not None:
+            self.tasks = []
+            self.constraints = []
+            return
 
         self.tasks = []
         self.tasks.append(Task("terminal", self.robots, SingleGoal(keyframes[0])))
@@ -90,17 +109,24 @@ class rai_random_two_dim(SequenceMixin, rai_env):
     ("rai.two_dim_single_robot_single_goal_w_rot", {"agents_can_rotate": True}),
 ])
 class rai_random_two_dim_single_agent(SequenceMixin, rai_env):
-    def __init__(self, agents_can_rotate=False):
-        self.C, keyframes = make_random_two_dim_single_goal(
+    def __init__(self, agents_can_rotate=False, layout=None, skip_ik: bool = False):
+        self.C, keyframes, self._scene_layout = make_random_two_dim_single_goal(
             num_agents=1,
             num_obstacles=5,
             agents_can_rotate=agents_can_rotate,
+            layout=layout,
+            skip_ik=skip_ik,
+            return_layout=True,
         )
         # self.C.view(True)
 
         self.robots = [f"a{i}" for i in range(1)]
 
         rai_env.__init__(self)
+        if skip_ik and layout is not None:
+            self.tasks = []
+            self.constraints = []
+            return
 
         self.tasks = []
         self.tasks.append(Task("terminal", self.robots, SingleGoal(keyframes[0])))
@@ -150,8 +176,10 @@ class rai_hallway_two_dim(SequenceMixin, rai_env):
 
 @register("rai.multi_agent_panda_single_goal")
 class rai_multi_panda_arm_single_goal_env(SequenceMixin, rai_env):
-    def __init__(self, num_robots: int = 3):
-        self.C, keyframes = make_panda_single_joint_goal_env(num_robots=num_robots)
+    def __init__(self, num_robots: int = 3, skip_ik: bool = False):
+        self.C, keyframes = make_panda_single_joint_goal_env(
+            num_robots=num_robots, skip_ik=skip_ik
+        )
 
         # more efficient collision scene that only has the collidabe shapes (and the links)
         self.C_coll = ry.Config()
@@ -173,6 +201,10 @@ class rai_multi_panda_arm_single_goal_env(SequenceMixin, rai_env):
         self.robots = self.robots[:num_robots]
 
         rai_env.__init__(self)
+        if skip_ik:
+            self.tasks = []
+            self.constraints = []
+            return
 
         self.tasks = [Task("terminal", self.robots, SingleGoal(keyframes[0]))]
         self.sequence = [0]
@@ -184,8 +216,10 @@ class rai_multi_panda_arm_single_goal_env(SequenceMixin, rai_env):
 
 @register("rai.single_panda_arm_single_goal")
 class rai_single_panda_arm_single_goal_env(SequenceMixin, rai_env):
-    def __init__(self):
-        self.C, keyframes = make_panda_single_joint_goal_env(num_robots=1)
+    def __init__(self, skip_ik: bool = False):
+        self.C, keyframes = make_panda_single_joint_goal_env(
+            num_robots=1, skip_ik=skip_ik
+        )
 
         # more efficient collision scene that only has the collidabe shapes (and the links)
         self.C_coll = ry.Config()
@@ -206,6 +240,10 @@ class rai_single_panda_arm_single_goal_env(SequenceMixin, rai_env):
         self.robots = ["a0"]
 
         rai_env.__init__(self)
+        if skip_ik:
+            self.tasks = []
+            self.constraints = []
+            return
 
         self.tasks = [Task("terminal", self.robots, SingleGoal(keyframes[0]))]
         self.sequence = [0]
@@ -216,8 +254,8 @@ class rai_single_panda_arm_single_goal_env(SequenceMixin, rai_env):
 
 @register("rai.handover_single_goal")
 class rai_ur10_handover_env(SequenceMixin, rai_env):
-    def __init__(self):
-        self.C, keyframes = make_handover_env()
+    def __init__(self, skip_ik: bool = False):
+        self.C, keyframes = make_handover_env(skip_ik=skip_ik)
 
         # more efficient collision scene that only has the collidabe shapes (and the links)
         self.C_coll = ry.Config()
@@ -241,6 +279,10 @@ class rai_ur10_handover_env(SequenceMixin, rai_env):
         self.robots = ["a1", "a2"]
 
         rai_env.__init__(self)
+        if skip_ik:
+            self.tasks = []
+            self.constraints = []
+            return
 
         self.tasks = [
             Task(
