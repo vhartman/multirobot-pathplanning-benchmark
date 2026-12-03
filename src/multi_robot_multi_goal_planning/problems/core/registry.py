@@ -4,6 +4,7 @@ from typing import Callable, Dict, Optional
 from importlib import import_module
 from functools import partial, wraps
 import random
+import sys
 import warnings
 
 import numpy as np
@@ -52,12 +53,18 @@ def _deterministic(factory, seed=0):
 
     Builders draw from random / np.random (task assignment, KOMO restarts). Without this, an
     environment depended on the caller's RNG state, so each run seed planned a different instance.
+    KOMO solves also draw from rai's own generator, so it is reseeded too, to rai's start-up state:
+    otherwise an environment built after any KOMO solve in the same process got other keyframes.
     """
     @wraps(factory)
     def build(*, instance_seed: int = seed, **kwargs):
         py, npy = random.getstate(), np.random.get_state()
         random.seed(instance_seed)
         np.random.seed(instance_seed)
+        if "robotic" in sys.modules:
+            # rai's start-up seed for every instance_seed: a build equals today's fresh-process build
+            from multi_robot_multi_goal_planning.problems.rai.rnd import reseed
+            reseed(0)
         try:
             return factory(**kwargs)
         finally:
