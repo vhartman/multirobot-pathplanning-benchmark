@@ -616,6 +616,10 @@ def convert_env_backend(env: BaseProblem, backend: str) -> BaseProblem:
         from .rai.from_mujoco import to_rai
 
         converted = to_rai(env)
+    elif current == "mujoco" and backend == "comotion":
+        from .comotion.from_mujoco import to_comotion_from_mujoco
+
+        converted = to_comotion_from_mujoco(env)
     else:
         raise ValueError(f"Unsupported backend conversion: {current!r} -> {backend!r}")
 

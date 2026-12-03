@@ -10,6 +10,11 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 HOME = np.array([0.0, -0.7854, 0.0, -2.1817, 0.0, 1.3962, 0.0])
+CUARMS_TABLETOP_START = np.array(
+    [0.0, -np.pi / 4.0, 0.0, -np.pi / 2.0, 0.0, np.pi / 2.0, np.pi / 4.0]
+)
+CUARMS_WELDING_START = np.array([0.0, -1.3, 0.0, -2.5, 0.0, 1.5, 0.8])
+CUARMS_PICK_PLACE_START = np.array([0.0, -1.0, 0.0, -2.4, 0.0, 1.4, 0.8])
 
 
 def quaternion(matrix):
@@ -27,6 +32,7 @@ def make_welding_model(
     hulls=None,
     sphere_model=None,
     workpiece_geometry="auto",
+    include_table=True,
 ):
     """Retain visual meshes; select frozen hulls or enclosing workpiece boxes."""
     if workpiece_geometry not in ("auto", "mesh", "boxes"):
@@ -48,6 +54,10 @@ def make_welding_model(
     # The release's collision geom is unnamed; disable by its mesh instead.
     for geom in spec.geoms:
         if "table_cube_collision" in geom.meshname:
+            geom.contype = geom.conaffinity = 0
+        if not include_table and (
+            geom.name == "floor" or "quad_table" in geom.meshname
+        ):
             geom.contype = geom.conaffinity = 0
     if use_hulls:
         for i, hull in enumerate(hulls):
@@ -104,67 +114,101 @@ def make_welding_model(
 def make_packing_model(assets, instance, geometry="source"):
     import xml.etree.ElementTree as ET
 
+    panda_path = (
+        Path(assets).resolve()
+        / "data/mujoco_world/assets/franka_emika_panda/panda.xml"
+    )
+
     root = ET.Element("mujoco")
     ET.SubElement(root, "option", integrator="implicitfast")  # as the attached panda.xml: no attach conflict
-    asset = ET.SubElement(root, "asset")
-    ET.SubElement(
-        asset,
-        "model",
-        name="panda",
-        file=str(
-            Path(assets).resolve()
-            / "data/mujoco_world/assets/franka_emika_panda/panda.xml"
-        ),
-    )
     world = ET.SubElement(root, "worldbody")
     ET.SubElement(world, "light", pos="0 0 3", diffuse=".8 .8 .8")
-    ET.SubElement(
-        world,
-        "geom",
-        name="table",
-        type="box",
-        pos="0 0 -.045",
-        size=".7 .5 .045",
-        rgba=".65 .66 .69 1",
-    )
-    region = instance.get("packing_region_half_size", [0.18, 0.16])
-    ET.SubElement(
-        world,
-        "geom",
-        name="region",
-        type="box",
-        pos="0 0 .0002",
-        size=f"{region[0]} {region[1]} .0002",
-        rgba=".18 .18 .2 1",
-        contype="0",
-        conaffinity="0",
-    )
-    for i, (x, yaw) in enumerate([(-0.58, 0), (0.58, 180)]):
-        body = ET.SubElement(
-            world, "body", name=f"panda{i+1}", pos=f"{x} 0 .003", euler=f"0 0 {yaw}"
-        )
+    if "obstacles" in instance:
+        for obs in instance["obstacles"]:
+            half = np.asarray(obs["size"], dtype=float) / 2.0
+            pose = np.asarray(obs["pose"], dtype=float)
+            obs_id = str(obs["id"])
+            rgba = ".22 .24 .28 1" if "platform" in obs_id else ".65 .66 .69 1"
+            ET.SubElement(
+                world,
+                "geom",
+                name=obs_id,
+                type="box",
+                pos=" ".join(map(str, pose[:3])),
+                quat=" ".join(map(str, pose[3:])),
+                size=" ".join(map(str, half)),
+                rgba=rgba,
+            )
+    else:
         ET.SubElement(
-            body, "attach", model="panda", body="link0", prefix=f"panda{i+1}/"
+            world,
+            "geom",
+            name="table",
+            type="box",
+            pos="0 0 -.045",
+            size=".7 .5 .045",
+            rgba=".65 .66 .69 1",
         )
+        region = instance.get("packing_region_half_size", [0.18, 0.16])
+        ET.SubElement(
+            world,
+            "geom",
+            name="region",
+            type="box",
+            pos="0 0 .0002",
+            size=f"{region[0]} {region[1]} .0002",
+            rgba=".18 .18 .2 1",
+            contype="0",
+            conaffinity="0",
+        )
+    if "robot_bases" in instance:
+        robot_count = len(instance["robot_bases"])
+        for i, base in enumerate(instance["robot_bases"]):
+            pose = np.asarray(base, dtype=float)
+            ET.SubElement(
+                world,
+                "body",
+                name=f"panda{i+1}",
+                pos=" ".join(map(str, pose[:3])),
+                quat=" ".join(map(str, pose[3:])),
+            )
+    else:
+        robot_count = 2
+        for i, (x, yaw) in enumerate([(-0.58, 0), (0.58, 180)]):
+            ET.SubElement(
+                world, "body", name=f"panda{i+1}", pos=f"{x} 0 .003", euler=f"0 0 {yaw}"
+            )
     colors = [".85 .1 .08 1", ".2 .75 .05 1", ".1 .6 .85 1", ".6 .1 .8 1"]
     for i, obj in enumerate(instance["objects"]):
-        body = ET.SubElement(
-            world,
-            "body",
+        body_attrs = dict(
             name=f"block_{i}",
             mocap="true",
             pos=" ".join(map(str, obj["start"])),
         )
+        if "start_quat" in obj:
+            body_attrs["quat"] = " ".join(map(str, obj["start_quat"]))
+        body = ET.SubElement(world, "body", **body_attrs)
+        half = np.asarray(obj.get("size", [0.06, 0.06, 0.06]), dtype=float) / 2.0
         ET.SubElement(
             body,
             "geom",
             name=f"block_geom_{i}",
             type="box",
-            size=".03 .03 .03",
+            size=" ".join(map(str, half)),
             rgba=colors[i % 4],
         )
     spec = mujoco.MjSpec.from_string(ET.tostring(root, encoding="unicode"))
-    for i in range(2):
+    for i in range(robot_count):
+        # Load a fresh MjSpec per robot because MuJoCo's attach mutates the child spec's
+        # prefixes, and strip the upstream 8-element 'home' keyframe (for a 9-DoF Panda).
+        panda_spec = mujoco.MjSpec.from_file(str(panda_path))
+        for key in list(panda_spec.keys):
+            if hasattr(panda_spec, "delete"):
+                panda_spec.delete(key)
+            else:
+                key.delete()
+        frame = spec.body(f"panda{i+1}").add_frame()
+        spec.attach(panda_spec, prefix=f"panda{i+1}/", frame=frame)
         spec.body(f"panda{i+1}/hand").add_site(
             name=f"panda{i+1}/grasp_tcp", pos=[0, 0, 0.1034], size=[0.003] * 3, group=4
         )

@@ -31,30 +31,64 @@ def load_instance(source):
     if not isinstance(instance, dict):
         raise ValueError("An instance must be a JSON object")
     kind = instance.get("kind")
-    if kind not in ("welding", "pack", "unpack"):
-        raise ValueError("Instance kind must be welding, pack or unpack")
+    if kind not in ("welding", "pack", "unpack", "stack", "hold", "pick_and_place"):
+        raise ValueError(
+            "Instance kind must be welding, pack, unpack, stack, hold, or pick_and_place"
+        )
     robots = instance.get("robots")
-    allowed = (4, 8) if kind == "welding" else (2,)
+    allowed = (4, 8) if kind == "welding" else ((2, 3, 4) if kind == "hold" else (2,))
     if type(robots) is not int or robots not in allowed:
         raise ValueError(f"{kind} requires robot count in {allowed}")
     resolution = float(instance.get("collision_resolution", 0.05))
     if not np.isfinite(resolution) or resolution <= 0:
         raise ValueError("collision_resolution must be finite and positive")
 
+    if "start_pose" in instance:
+        start_pose = np.asarray(instance["start_pose"], dtype=float)
+        if start_pose.shape not in ((7,), (robots, 7)) or not np.isfinite(start_pose).all():
+            raise ValueError(f"start_pose must be finite with shape (7,) or ({robots}, 7)")
+    if "robot_bases" in instance:
+        bases = instance["robot_bases"]
+        if len(bases) != robots:
+            raise ValueError(f"robot_bases length {len(bases)} must match robots={robots}")
+        for i, base in enumerate(bases):
+            b = _array(base, (7,), f"robot_bases[{i}]")
+            if np.linalg.norm(b[3:]) == 0:
+                raise ValueError(f"Invalid robot_bases[{i}] quaternion")
+    if "obstacles" in instance:
+        for i, obs in enumerate(instance["obstacles"]):
+            if not isinstance(obs.get("id"), str) or not obs["id"]:
+                raise ValueError(f"Invalid obstacle id at {i}")
+            size = _array(obs["size"], (3,), f"obstacles[{i}].size")
+            pose = _array(obs["pose"], (7,), f"obstacles[{i}].pose")
+            if np.any(size <= 0) or np.linalg.norm(pose[3:]) == 0:
+                raise ValueError(f"Invalid obstacle size or pose at {i}")
+
     objects = instance.get("objects", [])
     if kind != "welding":
         if not objects:
-            raise ValueError("Packing scenes require objects")
+            raise ValueError("Tabletop scenes require objects")
         for i, obj in enumerate(objects):
-            for key in ("start", "goal"):
-                _array(obj[key], (3,), f"objects[{i}].{key}")
-        region = _array(
-            instance.get("packing_region_half_size", [0.18, 0.16]),
-            (2,),
-            "packing_region_half_size",
-        )
-        if np.any(region <= 0):
-            raise ValueError("packing_region_half_size must be positive")
+            _array(obj["start"], (3,), f"objects[{i}].start")
+            if kind != "hold" or "goal" in obj:
+                _array(obj["goal"], (3,), f"objects[{i}].goal")
+            if "size" in obj:
+                sz = _array(obj["size"], (3,), f"objects[{i}].size")
+                if np.any(sz <= 0):
+                    raise ValueError(f"objects[{i}].size must be positive")
+            for qkey in ("start_quat", "goal_quat"):
+                if qkey in obj:
+                    q = _array(obj[qkey], (4,), f"objects[{i}].{qkey}")
+                    if np.linalg.norm(q) == 0:
+                        raise ValueError(f"Invalid objects[{i}].{qkey}")
+        if "obstacles" not in instance:
+            region = _array(
+                instance.get("packing_region_half_size", [0.18, 0.16]),
+                (2,),
+                "packing_region_half_size",
+            )
+            if np.any(region <= 0):
+                raise ValueError("packing_region_half_size must be positive")
     else:
         for i, box in enumerate(instance.get("boxes", [])):
             _array(box["position"], (3,), f"boxes[{i}].position")
@@ -96,13 +130,17 @@ def load_instance(source):
             ):
                 raise ValueError(f"Invalid weld target for task {name}")
         else:
-            obj = task.get("object")
-            if (
-                task.get("action") not in ("pick", "place")
-                or type(obj) is not int
-                or not 0 <= obj < len(objects)
-            ):
-                raise ValueError(f"Invalid object action for task {name}")
+            if "action" in task:
+                obj = task.get("object")
+                if (
+                    task.get("action") not in ("pick", "place")
+                    or type(obj) is not int
+                    or not 0 <= obj < len(objects)
+                ):
+                    raise ValueError(f"Invalid object action for task {name}")
+    for dep in instance.get("dependencies", []):
+        if len(dep) != 2 or dep[0] not in names or dep[1] not in names or dep[0] == dep[1]:
+            raise ValueError(f"Invalid task dependency: {dep!r}")
     return instance
 
 

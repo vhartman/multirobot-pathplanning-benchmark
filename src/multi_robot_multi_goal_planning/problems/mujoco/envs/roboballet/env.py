@@ -65,7 +65,7 @@ class _RoboBalletEnvironment(MujocoEnvironment):
             raise ValueError(f"Unknown collision geometry: {geometry!r}")
         self.geometry = geometry
         self.robots = [f"panda{i+1}" for i in range(instance["robots"])]
-        self.packing = instance["kind"] in ("pack", "unpack")
+        self.packing = instance["kind"] in ("pack", "unpack", "stack", "hold", "pick_and_place")
         self.model = (
             make_packing_model(self.assets, instance, geometry)
             if self.packing
@@ -78,6 +78,7 @@ class _RoboBalletEnvironment(MujocoEnvironment):
                 instance.get("hulls"),
                 instance.get("sphere_model"),
                 instance.get("workpiece_geometry", "auto"),
+                instance.get("include_table", True),
             )
         )
         self.data = mujoco.MjData(self.model)
@@ -101,8 +102,18 @@ class _RoboBalletEnvironment(MujocoEnvironment):
         self._all_robot_idx = self.qadr
         self.dofadr = self.model.jnt_dofadr[joints]
         self.limits = self.model.jnt_range[joints].T.copy()
-        self.start_pos = NpConfiguration.from_list([HOME.copy() for r in self.robots])
-        self.safe_pose = {r: HOME.copy() for r in self.robots}
+        raw_start = instance.get("start_pose")
+        if raw_start is None:
+            start_rows = [HOME.copy() for _ in self.robots]
+        else:
+            arr = np.asarray(raw_start, dtype=float)
+            start_rows = (
+                [arr.copy() for _ in self.robots]
+                if arr.ndim == 1
+                else [arr[i].copy() for i in range(len(self.robots))]
+            )
+        self.start_pos = NpConfiguration.from_list(start_rows)
+        self.safe_pose = {r: q.copy() for r, q in zip(self.robots, start_rows)}
         self.constraints = []
         self.collision_resolution = float(instance.get("collision_resolution", 0.05))
         self.collision_tolerance = 0.0
@@ -119,7 +130,11 @@ class _RoboBalletEnvironment(MujocoEnvironment):
             for i in range(len(instance.get("objects", [])))
         }
         self.initial_objects = {
-            f"block_{i}": ("world", tuple(obj["start"]), (1.0, 0.0, 0.0, 0.0))
+            f"block_{i}": (
+                "world",
+                tuple(obj["start"]),
+                tuple(obj.get("start_quat", (1.0, 0.0, 0.0, 0.0))),
+            )
             for i, obj in enumerate(instance.get("objects", []))
         }
         self.active_objects = self.initial_objects
@@ -411,6 +426,8 @@ class RoboBalletEnvironment(DependencyGraphMixin, _RoboBalletEnvironment):
             if robot in last:
                 self.graph.add_dependency(task["name"], last[robot])
             last[robot] = task["name"]
+        for before, after in self.instance.get("dependencies", []):
+            self.graph.add_dependency(after, before)
         self.graph.add_node("terminal")
         for name in last.values():
             self.graph.add_dependency("terminal", name)
@@ -430,15 +447,39 @@ class SequentialRoboBalletEnvironment(SequenceMixin, _RoboBalletEnvironment):
 
     def _initialize_task_order(self, sequence_seed):
         rng = np.random.default_rng(sequence_seed)
-        queues = [[i for i, task in enumerate(self.instance.get("tasks", []))
+        tasks = self.instance.get("tasks", [])
+        queues = [[i for i, task in enumerate(tasks)
                    if task["robot"] == robot] for robot in range(len(self.robots))]
         queues = [queue for queue in queues if queue]
+        deps = self.instance.get("dependencies", [])
+        if not deps:
+            self.sequence = []
+            while queues:
+                index = int(rng.integers(len(queues)))
+                self.sequence.append(queues[index].pop(0))
+                if not queues[index]:
+                    queues.pop(index)
+            self.sequence.append(len(self.tasks) - 1)
+            return DependencyType.FULLY_ORDERED
+
+        prereqs = {}
+        for before, after in deps:
+            prereqs.setdefault(after, set()).add(before)
+        done = set()
         self.sequence = []
         while queues:
-            index = int(rng.integers(len(queues)))
-            self.sequence.append(queues[index].pop(0))
-            if not queues[index]:
-                queues.pop(index)
+            ready = [
+                q_idx for q_idx, queue in enumerate(queues)
+                if prereqs.get(tasks[queue[0]]["name"], set()) <= done
+            ]
+            if not ready:
+                raise ValueError("Cyclic or unsatisfiable task dependencies in sequential mode")
+            pick = ready[int(rng.integers(len(ready)))]
+            task_idx = queues[pick].pop(0)
+            self.sequence.append(task_idx)
+            done.add(tasks[task_idx]["name"])
+            if not queues[pick]:
+                queues.pop(pick)
         self.sequence.append(len(self.tasks) - 1)
         return DependencyType.FULLY_ORDERED
 
@@ -449,7 +490,7 @@ class SequentialRoboBalletEnvironment(SequenceMixin, _RoboBalletEnvironment):
 # drop it (39 welds). Target 14 is reachable only by panda4, at the edge of that region (24.99 mm, 10.8 deg in the
 # frozen instance), so whether a fresh build finds it depends on numerics; the frozen instance has it. The 4-arm
 # presets keep all 40 and fail if any is uncovered.
-def make_roboballet_environment(assets=None, instance=None, geometry="source", *,
+def make_roboballet_environment(assets=None, instance=None, geometry=None, *,
                                kind=None, task_order="dependency", sequence_seed=0,
                                **scene_options):
     """Build a named preset or a prepared instance with explicit external assets.
@@ -465,6 +506,12 @@ def make_roboballet_environment(assets=None, instance=None, geometry="source", *
             instance = load_instance(instance)
             if instance["kind"] != kind:
                 raise ValueError(f"Preset {kind!r} does not match instance kind {instance['kind']!r}")
+    if geometry is None:
+        resolved_kind = instance["kind"] if instance is not None else scene_options.get("kind", "welding")
+        if resolved_kind == "welding" and scene_options.get("variant") == "cuarms":
+            geometry = "panda_spheres"
+        else:
+            geometry = "source"
     if task_order == "dependency":
         return RoboBalletEnvironment(assets, instance, geometry, **scene_options)
     if task_order == "random-sequence":
