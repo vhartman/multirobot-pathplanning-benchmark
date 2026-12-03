@@ -111,7 +111,7 @@ def build_scene_specs(
         return max(1.0, round((readme_s if readme else fast_s) * budget_scale, 2))
 
     specs: list[dict] = []
-    # 1. Pack & Unpack (2, 3, 4, 6, 8 cubes)
+    # 1. Pack & Unpack (2, 3, 4, 6, 8 cubes) — cuarms tabletop_data has 15 seeds (s0..s14)
     for kind in ("pack", "unpack"):
         for n, bf, br in [(2, 15, 35), (3, 15, 45), (4, 15, 50), (6, 20, 60), (8, 30, 70)]:
             specs.append(
@@ -122,7 +122,7 @@ def build_scene_specs(
                     env_kwargs=dict(variant="cuarms", objects=n, geometry="panda_spheres"),
                     tabletop=True,
                     seed_arg="seed",
-                    max_data_seed=9,
+                    max_data_seed=14,
                     budget_s=b(bf, br),
                 )
             )
@@ -137,7 +137,7 @@ def build_scene_specs(
                 env_kwargs=dict(objects=n, geometry="panda_spheres"),
                 tabletop=True,
                 seed_arg="seed",
-                max_data_seed=9,
+                max_data_seed=14,
                 budget_s=b(bf, br),
             )
         )
@@ -152,7 +152,7 @@ def build_scene_specs(
                 env_kwargs=dict(robots=r, geometry="panda_spheres"),
                 tabletop=True,
                 seed_arg="seed",
-                max_data_seed=9,
+                max_data_seed=14,
                 budget_s=b(bf, br),
             )
         )
@@ -171,15 +171,15 @@ def build_scene_specs(
         )
     )
 
-    # 5. RoboBallet welding (4r 10t, 4r 40t, 8r 40t)
+    # 5. RoboBallet welding (4r 10t, 4r 40t, 8r 40t) — cuarms roboballet_data has 10 episodes (0..9)
     specs.append(
         dict(
             group="rb_4r_10t",
             sublabel="rb_4r_10t",
             env_name="roboballet.welding_4",
-            env_kwargs=dict(variant="cuarms", target_count=10),
+            env_kwargs=dict(variant="cuarms", targets=10),
             tabletop=False,
-            seed_arg="seed",
+            seed_arg="episode",
             max_data_seed=9,
             budget_s=b(30, 40),
         )
@@ -189,9 +189,9 @@ def build_scene_specs(
             group="rb_4r_40t",
             sublabel="rb_4r_40t",
             env_name="roboballet.welding_4",
-            env_kwargs=dict(variant="cuarms", target_count=40),
+            env_kwargs=dict(variant="cuarms", targets=40),
             tabletop=False,
-            seed_arg="seed",
+            seed_arg="episode",
             max_data_seed=9,
             budget_s=b(60, 115),
         )
@@ -200,10 +200,10 @@ def build_scene_specs(
         dict(
             group="rb_8r_40t",
             sublabel="rb_8r_40t",
-            env_name="roboballet.welding_8",
-            env_kwargs=dict(variant="cuarms", target_count=40),
+            env_name="roboballet.welding",
+            env_kwargs=dict(variant="cuarms", targets=40),
             tabletop=False,
-            seed_arg="seed",
+            seed_arg="episode",
             max_data_seed=9,
             budget_s=b(100, 120),
         )
@@ -263,14 +263,22 @@ def expand_jobs(
     return jobs
 
 
-def prebuild_instance_caches(jobs: list[dict]) -> None:
-    """Build and cache each unique (env_name, env_kwargs) once sequentially.
-
-    Prevents parallel workers from racing on ~/.cache/mrmg/roboballet/instances
-    or duplicating IK preparation.
-    """
+def _prebuild_one(item: tuple[str, dict]) -> tuple[str, float]:
     from multi_robot_multi_goal_planning.problems import get_env_by_name
 
+    name, kw = item
+    t0 = time.perf_counter()
+    env = get_env_by_name(name, **kw)
+    env.close()
+    return name, time.perf_counter() - t0
+
+
+def prebuild_instance_caches(jobs: list[dict], workers: int = 1) -> None:
+    """Build and cache each unique (env_name, env_kwargs) once before planning.
+
+    Deduplicating unique (env_name, env_kwargs) first guarantees distinct cache
+    filenames so parallel pre-building is race-free and fast.
+    """
     seen: set[str] = set()
     unique: list[tuple[str, dict]] = []
     for job in jobs:
@@ -279,15 +287,25 @@ def prebuild_instance_caches(jobs: list[dict]) -> None:
             seen.add(key)
             unique.append((job["env_name"], job["env_kwargs"]))
 
-    print(f"Pre-building / verifying {len(unique)} unique scene instances...", flush=True)
+    n_w = max(1, min(workers, len(unique)))
+    print(f"Pre-building / verifying {len(unique)} unique scene instances (workers={n_w})...", flush=True)
     t0 = time.perf_counter()
-    for i, (name, kw) in enumerate(unique, 1):
-        t_i = time.perf_counter()
-        env = get_env_by_name(name, **kw)
-        env.close()
-        dt = time.perf_counter() - t_i
-        if dt > 0.5 or i == len(unique):
-            print(f"  [{i}/{len(unique)}] {name} ({dt:.2f}s)", flush=True)
+    done = 0
+    if n_w <= 1:
+        for item in unique:
+            name, dt = _prebuild_one(item)
+            done += 1
+            if dt > 0.5 or done == len(unique):
+                print(f"  [{done}/{len(unique)}] {name} ({dt:.2f}s)", flush=True)
+    else:
+        ctx = get_context("spawn")
+        with ProcessPoolExecutor(max_workers=n_w, mp_context=ctx) as pool:
+            futs = [pool.submit(_prebuild_one, item) for item in unique]
+            for fut in as_completed(futs):
+                name, dt = fut.result()
+                done += 1
+                if dt > 0.5 or done == len(unique) or done % 25 == 0:
+                    print(f"  [{done}/{len(unique)}] {name} ({dt:.2f}s)", flush=True)
     print(f"Instance cache ready in {time.perf_counter() - t0:.1f}s.", flush=True)
 
 
@@ -558,7 +576,13 @@ def write_summary(rows: list[dict], summary_path: Path) -> None:
             )
         lines.append("")
 
-    summary_path.write_text("\n".join(lines) + "\n")
+    _atomic_write_text(summary_path, "\n".join(lines) + "\n")
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(text)
+    os.replace(tmp, path)
 
 
 def main() -> None:
@@ -610,16 +634,24 @@ def main() -> None:
     jobs = expand_jobs(specs, seeds, lifts, args.backend, planner_cfg, args.save_paths, paths_dir)
 
     rows: list[dict] = []
-    conv_entries: list[dict] = []
+    conv_by_key: dict[tuple[float, str, int], dict] = {}
     done_keys: set[tuple[float, str, int]] = set()
-    if not args.no_resume and results_path.is_file():
+    if args.no_resume:
+        for p in (results_path, conv_path):
+            if p.is_file():
+                p.unlink()
+    elif results_path.is_file():
         for line in results_path.read_text().splitlines():
             if line.strip():
                 r = json.loads(line)
-                rows.append(r)
-                done_keys.add((round(float(r["approach_lift"]), 4), r["sublabel"], int(r["planner_seed"])))
+                key = (round(float(r["approach_lift"]), 4), r["sublabel"], int(r["planner_seed"]))
+                if key not in done_keys:
+                    rows.append(r)
+                    done_keys.add(key)
         if conv_path.is_file():
-            conv_entries = json.loads(conv_path.read_text())
+            for c in json.loads(conv_path.read_text()):
+                ckey = (round(float(c["approach_lift"]), 4), c["sublabel"], int(c["planner_seed"]))
+                conv_by_key[ckey] = c
 
     pending = [
         j for j in jobs
@@ -634,46 +666,59 @@ def main() -> None:
         print(f"Nothing remaining. Summary refreshed at {summary_path}", flush=True)
         return
 
-    prebuild_instance_caches(pending)
+    prebuild_instance_caches(pending, workers=args.workers)
 
     t_all = time.perf_counter()
     completed = 0
+    errors = 0
 
     def record(row: dict, conv: dict) -> None:
         nonlocal completed
         completed += 1
+        key = (round(float(row["approach_lift"]), 4), row["sublabel"], int(row["planner_seed"]))
         rows.append(row)
-        conv_entries.append(conv)
+        conv_by_key[key] = conv
         with results_path.open("a") as f:
             f.write(json.dumps(row) + "\n")
-        conv_path.write_text(json.dumps(conv_entries))
+            f.flush()
+        _atomic_write_text(conv_path, json.dumps(list(conv_by_key.values())))
         write_summary(rows, summary_path)
-        elapsed_min = (time.perf_counter() - t_all) / 60.0
+        elapsed_s = time.perf_counter() - t_all
+        eta_min = (elapsed_s / completed) * (len(pending) - completed) / 60.0
         t1_s = "-" if row["t_init"] is None else f"{row['t_init']:6.3f}s"
         mk_s = "-" if row["makespan_task_s"] is None else f"{row['makespan_task_s']:5.2f}s"
         c_s = "-" if row["final_cost"] is None else f"{row['final_cost']:6.2f}"
         print(
             f"[{completed:3d}/{len(pending)}] {row['sublabel']:14s} lift={row['approach_lift']:.2f} s={row['planner_seed']:2d} | "
             f"sol={int(row['solved'])} valid={int(row['valid_plan'])}/{int(row['valid_mj'])} "
-            f"t1={t1_s} mk={mk_s} cost={c_s} (total={elapsed_min:.1f}m)",
+            f"t1={t1_s} mk={mk_s} cost={c_s} (elapsed={elapsed_s/60.0:.1f}m, eta={eta_min:.1f}m)",
             flush=True,
         )
 
     if args.workers <= 1:
         _worker_init()
         for job in pending:
-            record(*run_one_job(job))
+            try:
+                record(*run_one_job(job))
+            except Exception as exc:
+                errors += 1
+                print(f"[ERROR] {job['sublabel']} lift={job['approach_lift']} s={job['planner_seed']}: {exc}", flush=True)
     else:
         ctx = get_context("spawn")
         with ProcessPoolExecutor(
             max_workers=args.workers, mp_context=ctx, initializer=_worker_init
         ) as pool:
-            futs = [pool.submit(run_one_job, job) for job in pending]
-            for fut in as_completed(futs):
-                record(*fut.result())
+            fut_to_job = {pool.submit(run_one_job, job): job for job in pending}
+            for fut in as_completed(fut_to_job):
+                job = fut_to_job[fut]
+                try:
+                    record(*fut.result())
+                except Exception as exc:
+                    errors += 1
+                    print(f"[ERROR] {job['sublabel']} lift={job['approach_lift']} s={job['planner_seed']}: {exc}", flush=True)
 
     print(
-        f"\nCOMPLETE: {completed} runs in {(time.perf_counter() - t_all) / 60.0:.1f} min.\n"
+        f"\nCOMPLETE: {completed} runs ({errors} errors) in {(time.perf_counter() - t_all) / 60.0:.1f} min.\n"
         f"Summary: {summary_path}\nConvergence: {conv_path}",
         flush=True,
     )

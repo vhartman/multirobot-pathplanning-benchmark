@@ -622,134 +622,145 @@ def make_cuarms_tabletop_instance(
                 else list(goals)
             )
             placed = {}
-            for oid in order:
-                i = obj_index[oid]
-                o = objects_data[i]
-                surface_id = goals[oid]["on"]
-                resting = _resting_sg(placed)
-
-                # Candidate arms: least-loaded first, tie-broken by proximity to cube start
-                arm_order = sorted(
-                    range(robots),
-                    key=lambda r: (
-                        per_robot_count[r],
-                        float(np.linalg.norm(np.asarray(o["start"][:2]) - base_xy[r])),
-                    ),
-                )
-
-                solved_cube = False
-                for robot in arm_order:
-                    base_yaw = _quat_to_yaw(o["start_quat"])
-                    R_obj_start = _quat_to_matrix(o["start_quat"])
-                    pick_cands: list[np.ndarray] = []
-                    pick_above: list[np.ndarray] | None = None
-                    pick_rot = None
-                    for k in range(4):
-                        rot = _tool_rot_down(base_yaw + k * np.pi / 2.0)
-                        rel_q_try = quaternion(rot.T @ R_obj_start)
-                        cands, above = _solve_topdown_ik_candidates(
-                            env,
-                            robot,
-                            np.asarray(o["start"]),
-                            rot,
-                            resting_objects=resting,
-                            held_object=None,
-                            rng=rng,
-                            current_q=current_qs[robot],
-                            ik_options=ik_options,
-                            approach_lift=approach_lift,
-                            held_after=(i, np.zeros(3), rel_q_try),
-                        )
-                        if len(cands) > len(pick_cands):
-                            pick_cands, pick_above, pick_rot = cands, above, rot
-                        if len(pick_cands) >= ik_options:
-                            break
-                    if not pick_cands or pick_rot is None:
+            remaining = list(order)
+            while remaining:
+                progress = False
+                deferred: list[str] = []
+                for oid in remaining:
+                    i = obj_index[oid]
+                    o = objects_data[i]
+                    surface_id = goals[oid]["on"]
+                    if surface_id in obj_index and surface_id not in placed:
+                        deferred.append(oid)
                         continue
+                    resting = _resting_sg(placed)
 
-                    rel_R = pick_rot.T @ R_obj_start
-                    rel_q = quaternion(rel_R)
-
-                    # Candidate placement poses
-                    spot_tries = 1 if surface_id in obj_index else 30
-                    for _ in range(spot_tries):
-                        if surface_id in obj_index:
-                            below_p, below_q = placed[surface_id]
-                            below_size = objects_data[obj_index[surface_id]]["size"]
-                            goal_p = [
-                                below_p[0],
-                                below_p[1],
-                                below_p[2] + (below_size[2] + o["size"][2]) / 2.0 + PLACE_GAP,
-                            ]
-                            goal_q = list(below_q)
-                        else:
-                            surf = obs_by_id[surface_id]
-                            goal_z = _box_top(surf) + o["size"][2] / 2.0 + PLACE_GAP
-                            taken_spots = [
-                                (
-                                    np.asarray(
-                                        (placed[other["id"]][0] if other["id"] in placed else other["start"])[:2],
-                                        dtype=float,
-                                    ),
-                                    _cube_radius(other["size"]),
-                                )
-                                for other in objects_data
-                                if other["id"] != oid
-                            ]
-                            try:
-                                goal_p, goal_q = _sample_spot_on_surface(
-                                    rng,
-                                    o["size"],
-                                    surf,
-                                    obstacles,
-                                    taken_spots,
-                                    z=goal_z,
-                                    margin=SPOT_MARGIN if kind != "stack" else 0.004,
-                                    max_tries=80,
-                                )
-                            except RuntimeError:
-                                continue
-
-                        R_obj_goal = _quat_to_matrix(goal_q)
-                        rot_place = R_obj_goal @ rel_R.T
-                        place_cands, place_above = _solve_topdown_ik_candidates(
-                            env,
-                            robot,
-                            np.asarray(goal_p),
-                            rot_place,
-                            resting_objects=resting,
-                            held_object=(i, np.zeros(3), rel_q),
-                            rng=rng,
-                            current_q=pick_cands[0],
-                            ik_options=ik_options,
-                            approach_lift=approach_lift,
-                            held_after=None,
-                        )
-                        if place_cands:
-                            o["goal"] = goal_p
-                            o["goal_quat"] = goal_q
-                            _add_action_with_approach("pick", robot, i, pick_cands, pick_above)
-                            _add_action_with_approach("place", robot, i, place_cands, place_above)
-                            placed[oid] = (goal_p, goal_q)
-                            per_robot_count[robot] += 1
-                            if surface_id in obj_index:
-                                below_idx = obj_index[surface_id]
-                                if approach_lift > 0.0:
-                                    instance["dependencies"].append(
-                                        [f"post_place_{below_idx}", f"pre_place_{i}"]
-                                    )
-                                else:
-                                    instance["dependencies"].append(
-                                        [f"place_{below_idx}", f"place_{i}"]
-                                    )
-                            solved_cube = True
-                            break
-                    if solved_cube:
-                        break
-                if not solved_cube:
-                    raise RuntimeError(
-                        f"Could not find collision-free pick/place IK for {oid} in cuarms.{kind}"
+                    # Candidate arms: least-loaded first, tie-broken by proximity to cube start
+                    arm_order = sorted(
+                        range(robots),
+                        key=lambda r: (
+                            per_robot_count[r],
+                            float(np.linalg.norm(np.asarray(o["start"][:2]) - base_xy[r])),
+                        ),
                     )
+
+                    solved_cube = False
+                    for robot in arm_order:
+                        base_yaw = _quat_to_yaw(o["start_quat"])
+                        R_obj_start = _quat_to_matrix(o["start_quat"])
+                        pick_cands: list[np.ndarray] = []
+                        pick_above: list[np.ndarray] | None = None
+                        pick_rot = None
+                        for k in range(4):
+                            rot = _tool_rot_down(base_yaw + k * np.pi / 2.0)
+                            rel_q_try = quaternion(rot.T @ R_obj_start)
+                            cands, above = _solve_topdown_ik_candidates(
+                                env,
+                                robot,
+                                np.asarray(o["start"]),
+                                rot,
+                                resting_objects=resting,
+                                held_object=None,
+                                rng=rng,
+                                current_q=current_qs[robot],
+                                ik_options=ik_options,
+                                approach_lift=approach_lift,
+                                held_after=(i, np.zeros(3), rel_q_try),
+                            )
+                            if len(cands) > len(pick_cands):
+                                pick_cands, pick_above, pick_rot = cands, above, rot
+                            if len(pick_cands) >= ik_options:
+                                break
+                        if not pick_cands or pick_rot is None:
+                            continue
+
+                        rel_R = pick_rot.T @ R_obj_start
+                        rel_q = quaternion(rel_R)
+
+                        # Candidate placement poses
+                        spot_tries = 1 if surface_id in obj_index else 30
+                        for _ in range(spot_tries):
+                            if surface_id in obj_index:
+                                below_p, below_q = placed[surface_id]
+                                below_size = objects_data[obj_index[surface_id]]["size"]
+                                goal_p = [
+                                    below_p[0],
+                                    below_p[1],
+                                    below_p[2] + (below_size[2] + o["size"][2]) / 2.0 + PLACE_GAP,
+                                ]
+                                goal_q = list(below_q)
+                            else:
+                                surf = obs_by_id[surface_id]
+                                goal_z = _box_top(surf) + o["size"][2] / 2.0 + PLACE_GAP
+                                taken_spots = [
+                                    (
+                                        np.asarray(
+                                            (placed[other["id"]][0] if other["id"] in placed else other["start"])[:2],
+                                            dtype=float,
+                                        ),
+                                        _cube_radius(other["size"]),
+                                    )
+                                    for other in objects_data
+                                    if other["id"] != oid
+                                ]
+                                try:
+                                    goal_p, goal_q = _sample_spot_on_surface(
+                                        rng,
+                                        o["size"],
+                                        surf,
+                                        obstacles,
+                                        taken_spots,
+                                        z=goal_z,
+                                        margin=SPOT_MARGIN if kind != "stack" else 0.004,
+                                        max_tries=80,
+                                    )
+                                except RuntimeError:
+                                    continue
+
+                            R_obj_goal = _quat_to_matrix(goal_q)
+                            rot_place = R_obj_goal @ rel_R.T
+                            place_cands, place_above = _solve_topdown_ik_candidates(
+                                env,
+                                robot,
+                                np.asarray(goal_p),
+                                rot_place,
+                                resting_objects=resting,
+                                held_object=(i, np.zeros(3), rel_q),
+                                rng=rng,
+                                current_q=pick_cands[0],
+                                ik_options=ik_options,
+                                approach_lift=approach_lift,
+                                held_after=None,
+                            )
+                            if place_cands:
+                                o["goal"] = goal_p
+                                o["goal_quat"] = goal_q
+                                _add_action_with_approach("pick", robot, i, pick_cands, pick_above)
+                                _add_action_with_approach("place", robot, i, place_cands, place_above)
+                                placed[oid] = (goal_p, goal_q)
+                                per_robot_count[robot] += 1
+                                if surface_id in obj_index:
+                                    below_idx = obj_index[surface_id]
+                                    if approach_lift > 0.0:
+                                        instance["dependencies"].append(
+                                            [f"post_place_{below_idx}", f"pre_place_{i}"]
+                                        )
+                                    else:
+                                        instance["dependencies"].append(
+                                            [f"place_{below_idx}", f"place_{i}"]
+                                        )
+                                solved_cube = True
+                                progress = True
+                                break
+                        if solved_cube:
+                            break
+                    if not solved_cube:
+                        deferred.append(oid)
+                if not progress:
+                    raise RuntimeError(
+                        f"Could not find collision-free pick/place IK for {deferred[0]} in cuarms.{kind}"
+                    )
+                remaining = deferred
     finally:
         env.close()
 
