@@ -150,40 +150,115 @@ def draw_monotone(
 
 
 def normalize_entries(raw) -> list[dict]:
-    """Accept either list[dict] (from scripts/run_cuarms_benchmark.py) or legacy dict[sublabel, list]."""
+    """Accept list[dict], {"results": [...]}, or legacy dict[sublabel, list]."""
+    if isinstance(raw, dict) and isinstance(raw.get("results"), list):
+        raw = raw["results"]
     if isinstance(raw, list):
-        return raw
-    entries: list[dict] = []
-    for sublabel, items in raw.items():
-        for item in items:
-            entries.append(
+        out: list[dict] = []
+        for item in raw:
+            mks = item.get("makespans_task")
+            if mks is None:
+                mks = item.get("task_makespans", [])
+            out.append(
                 dict(
-                    sublabel=sublabel,
+                    sublabel=item["sublabel"],
                     approach_lift=round(float(item.get("approach_lift", 0.0)), 4),
-                    planner_seed=int(item.get("planner_seed", 0)),
+                    planner_seed=int(item.get("planner_seed", item.get("seed", 0))),
                     budget_s=float(item.get("budget_s", 0.0)),
                     solved=bool(item.get("times")),
                     times=item.get("times", []),
                     costs=item.get("costs", []),
-                    makespans_task=item.get("makespans_task", []),
+                    makespans_task=mks,
+                )
+            )
+        return out
+    entries: list[dict] = []
+    for sublabel, items in raw.items():
+        for item in items:
+            mks = item.get("makespans_task")
+            if mks is None:
+                mks = item.get("task_makespans", [])
+            entries.append(
+                dict(
+                    sublabel=sublabel,
+                    approach_lift=round(float(item.get("approach_lift", 0.0)), 4),
+                    planner_seed=int(item.get("planner_seed", item.get("seed", 0))),
+                    budget_s=float(item.get("budget_s", 0.0)),
+                    solved=bool(item.get("times")),
+                    times=item.get("times", []),
+                    costs=item.get("costs", []),
+                    makespans_task=mks,
                 )
             )
     return entries
 
 
-def plot_readme_makespan(entries: list[dict], out_dir: Path) -> None:
+CUARMS_TFIRST = {spec[0]: spec[2] for spec in README_PANELS if spec is not None}
+
+
+def _annotate_cuarms_tfirst(ax, cu_t1: float) -> None:
+    """Draw cuArms README t_first vertical dotted line and compact label."""
+    ax.axvline(cu_t1, color=CUARMS_BLUE, lw=1.2, ls=":", alpha=0.85, zorder=2)
+    ax.annotate(
+        f"t₁={cu_t1:g}s",
+        xy=(cu_t1, 0.97),
+        xycoords=("data", "axes fraction"),
+        xytext=(3, -2),
+        textcoords="offset points",
+        ha="left",
+        va="top",
+        fontsize=7.0,
+        color=CUARMS_BLUE,
+        bbox=dict(boxstyle="round,pad=0.14", fc="white", ec="none", alpha=0.78),
+        zorder=7,
+    )
+
+
+def plot_readme_makespan(
+    entries: list[dict],
+    out_dir: Path,
+    *,
+    overlay_entries: list[dict] | None = None,
+    overlay_label: str = "Step 4 multi-IK",
+    present_only: bool = False,
+    filename_stem: str = "cuarms-readme-convergence-makespan",
+) -> None:
     lifts = sorted({round(float(e["approach_lift"]), 4) for e in entries})
-    lift_colors = {lift: PALETTE[i % len(PALETTE)] for i, lift in enumerate(lifts)}
+    lift_colors = {lift: PALETTE[i % 2] for i, lift in enumerate(lifts)}
 
     by_key: dict[tuple[str, float], list[dict]] = {}
     for e in entries:
         by_key.setdefault((e["sublabel"], round(float(e["approach_lift"]), 4)), []).append(e)
 
-    fig, axes = plt.subplots(3, 4, figsize=(13.6, 7.6), constrained_layout=False)
-    fig.subplots_adjust(left=0.055, right=0.985, top=0.93, bottom=0.14, wspace=0.25, hspace=0.40)
+    ov_lifts: list[float] = []
+    ov_by_key: dict[tuple[str, float], list[dict]] = {}
+    ov_colors: dict[float, str] = {}
+    if overlay_entries:
+        ov_lifts = sorted({round(float(e["approach_lift"]), 4) for e in overlay_entries})
+        # Use distinct Okabe-Ito colors (amber for lift=0, purple for lift>0)
+        for i, lift in enumerate(ov_lifts):
+            ov_colors[lift] = PALETTE[3] if lift == 0.0 else PALETTE[2]
+        for e in overlay_entries:
+            ov_by_key.setdefault((e["sublabel"], round(float(e["approach_lift"]), 4)), []).append(e)
 
-    for idx, spec in enumerate(README_PANELS):
-        ax = axes[idx // 4, idx % 4]
+    if present_only:
+        source_keys = set(ov_by_key.keys()) if overlay_entries else set(by_key.keys())
+        present_subs = {sub for sub, _ in source_keys}
+        panels = [spec for spec in README_PANELS if spec is not None and spec[0] in present_subs]
+        ncols = min(3, len(panels)) if panels else 1
+        nrows = (len(panels) + ncols - 1) // ncols
+        fig, axes = plt.subplots(nrows, ncols, figsize=(4.55 * ncols, 3.25 * nrows + 0.9), constrained_layout=False)
+        axes_flat = np.atleast_1d(axes).ravel()
+        fig.subplots_adjust(left=0.065, right=0.985, top=0.92, bottom=0.17, wspace=0.25, hspace=0.42)
+    else:
+        panels = README_PANELS
+        nrows, ncols = 3, 4
+        fig, axes = plt.subplots(nrows, ncols, figsize=(13.6, 7.6), constrained_layout=False)
+        axes_flat = axes.ravel()
+        fig.subplots_adjust(left=0.055, right=0.985, top=0.93, bottom=0.14, wspace=0.25, hspace=0.40)
+
+    for idx, spec in enumerate(panels):
+        ax = axes_flat[idx]
         if spec is None:
             ax.axis("off")
             continue
@@ -200,11 +275,28 @@ def plot_readme_makespan(entries: list[dict], out_dir: Path) -> None:
                 for r in rs
                 if r.get("times") and r.get("makespans_task")
             ]
-            t_pts, y_pts = draw_monotone(ax, curves, budget, lift_colors[lift], show_seeds=(len(lifts) == 1))
+            t_pts, y_pts = draw_monotone(
+                ax, curves, budget, lift_colors[lift],
+                show_seeds=(len(lifts) == 1 and not overlay_entries),
+            )
             xs_all.extend(t_pts)
             ys_all.extend(y_pts)
 
-        ax.axvline(cu_t1, color=CUARMS_BLUE, lw=1.2, ls=":", alpha=0.85, zorder=2)
+        for lift in ov_lifts:
+            rs = ov_by_key.get((sub, lift), [])
+            if not rs:
+                continue
+            budget = max(float(r["budget_s"]) for r in rs)
+            curves = [
+                (r["times"], r["makespans_task"])
+                for r in rs
+                if r.get("times") and r.get("makespans_task")
+            ]
+            t_pts, y_pts = draw_monotone(ax, curves, budget, ov_colors[lift], show_seeds=True)
+            xs_all.extend(t_pts)
+            ys_all.extend(y_pts)
+
+        _annotate_cuarms_tfirst(ax, cu_t1)
         ax.scatter(
             [cu_tp], [cu_mk],
             marker="*", s=115, color=CUARMS_BLUE,
@@ -234,19 +326,29 @@ def plot_readme_makespan(entries: list[dict], out_dir: Path) -> None:
         ax.spines["top"].set_visible(False)
         ax.spines["right"].set_visible(False)
         ax.set_title(title, pad=5)
-        if idx % 4 == 0:
+        if idx % ncols == 0:
             ax.set_ylabel("makespan [s]")
-        if idx >= 8:
+        if idx >= (nrows - 1) * ncols:
             ax.set_xlabel("time [s]")
+
+    for idx in range(len(panels), len(axes_flat)):
+        axes_flat[idx].axis("off")
 
     handles = []
     for lift in lifts:
         lbl = (
-            "BiRRT* + CoMotion (baseline, lift=0)"
+            "BiRRT* + CoMotion (single-IK, lift=0)"
             if lift == 0.0
-            else f"BiRRT* + CoMotion (approach_lift={lift:.2f} m)"
+            else f"BiRRT* + CoMotion (single-IK, lift={lift:.2f} m)"
         )
         handles.append(Line2D([0], [0], color=lift_colors[lift], lw=2.2, label=lbl))
+    for lift in ov_lifts:
+        lbl = (
+            f"{overlay_label} (lift=0)"
+            if lift == 0.0
+            else f"{overlay_label} (lift={lift:.2f} m)"
+        )
+        handles.append(Line2D([0], [0], color=ov_colors[lift], lw=2.2, label=lbl))
     handles.extend(
         [
             Line2D(
@@ -256,14 +358,20 @@ def plot_readme_makespan(entries: list[dict], out_dir: Path) -> None:
             Line2D([0], [0], color=CUARMS_BLUE, lw=1.2, ls=":", label="cuArms README t_first"),
         ]
     )
-    fig.legend(handles=handles, loc="lower center", ncol=2, frameon=False, bbox_to_anchor=(0.5, 0.01))
+    ncol_leg = 3 if len(handles) > 4 else 2
+    fig.legend(handles=handles, loc="lower center", ncol=ncol_leg, frameon=False, bbox_to_anchor=(0.5, 0.01))
     out_dir.mkdir(parents=True, exist_ok=True)
     for ext in ("png", "svg"):
-        fig.savefig(out_dir / f"cuarms-readme-convergence-makespan.{ext}", dpi=220)
+        fig.savefig(out_dir / f"{filename_stem}.{ext}", dpi=220)
     plt.close(fig)
 
 
-def plot_all_cost(entries: list[dict], out_dir: Path) -> None:
+def plot_all_cost(
+    entries: list[dict],
+    out_dir: Path,
+    *,
+    filename_stem: str = "cuarms-all-convergence-cost",
+) -> None:
     lifts = sorted({round(float(e["approach_lift"]), 4) for e in entries})
     lift_colors = {lift: PALETTE[i % len(PALETTE)] for i, lift in enumerate(lifts)}
 
@@ -281,6 +389,7 @@ def plot_all_cost(entries: list[dict], out_dir: Path) -> None:
     axes_flat = np.atleast_1d(axes).ravel()
     fig.subplots_adjust(left=0.055, right=0.985, top=0.95, bottom=0.10, wspace=0.25, hspace=0.45)
 
+    has_any_t1 = False
     for idx, (sub, title) in enumerate(present):
         ax = axes_flat[idx]
         xs_all, ys_all = [], []
@@ -293,6 +402,12 @@ def plot_all_cost(entries: list[dict], out_dir: Path) -> None:
             t_pts, y_pts = draw_monotone(ax, curves, budget, lift_colors[lift], show_seeds=(len(lifts) == 1))
             xs_all.extend(t_pts)
             ys_all.extend(y_pts)
+
+        cu_t1 = CUARMS_TFIRST.get(sub)
+        if cu_t1 is not None:
+            _annotate_cuarms_tfirst(ax, cu_t1)
+            xs_all.append(cu_t1)
+            has_any_t1 = True
 
         ax.set_xscale("log")
         ax.set_yscale("log")
@@ -321,24 +436,46 @@ def plot_all_cost(entries: list[dict], out_dir: Path) -> None:
         )
         for lift in lifts
     ]
+    if has_any_t1:
+        handles.append(
+            Line2D([0], [0], color=CUARMS_BLUE, lw=1.2, ls=":", label="cuArms README t_first")
+        )
     fig.legend(handles=handles, loc="lower center", ncol=len(handles), frameon=False, bbox_to_anchor=(0.5, 0.01))
     out_dir.mkdir(parents=True, exist_ok=True)
     for ext in ("png", "svg"):
-        fig.savefig(out_dir / f"cuarms-all-convergence-cost.{ext}", dpi=220)
+        fig.savefig(out_dir / f"{filename_stem}.{ext}", dpi=220)
     plt.close(fig)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--convergence", type=Path, required=True)
+    parser.add_argument("--overlay", type=Path, default=None, help="Optional second convergence JSON to overlay on README makespan panels.")
+    parser.add_argument("--overlay-label", type=str, default="Step 4 multi-IK")
+    parser.add_argument("--present-only", action="store_true", help="Only plot README panels present in the dataset (or overlay).")
+    parser.add_argument("--makespan-name", type=str, default="cuarms-readme-convergence-makespan")
+    parser.add_argument("--skip-cost", action="store_true", help="Skip generating the all-scenes joint-cost figure.")
     parser.add_argument("--out-dir", type=Path, default=None)
     args = parser.parse_args()
 
     out_dir = args.out_dir or (args.convergence.parent / "figures")
     setup_style()
     entries = normalize_entries(json.loads(args.convergence.read_text()))
-    plot_readme_makespan(entries, out_dir)
-    plot_all_cost(entries, out_dir)
+    overlay_entries = (
+        normalize_entries(json.loads(args.overlay.read_text()))
+        if args.overlay is not None
+        else None
+    )
+    plot_readme_makespan(
+        entries,
+        out_dir,
+        overlay_entries=overlay_entries,
+        overlay_label=args.overlay_label,
+        present_only=args.present_only,
+        filename_stem=args.makespan_name,
+    )
+    if not args.skip_cost:
+        plot_all_cost(entries, out_dir)
     print(f"Wrote monotone convergence figures to {out_dir}")
 
 
