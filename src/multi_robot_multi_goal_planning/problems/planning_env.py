@@ -1201,11 +1201,21 @@ class SequenceMixin(BaseModeLogic):
 
         return [next_task_ids]
 
+    def _conditional_branch_key(self, mode: Mode):
+        """Distinguish modes carrying active ConditionalGoal branches without merging distinct IK branches."""
+        key = []
+        for r_idx, tid in enumerate(mode.task_ids):
+            goal = self.tasks[tid].goal
+            if isinstance(goal, ConditionalGoal):
+                key.append((r_idx, int(tid), goal.matched_index(mode)))
+        return tuple(key) if key else None
+
     def get_next_modes(self, q: Optional[Configuration], mode: Mode) -> List[Mode]:
         next_task_ids = self.get_valid_next_task_combinations(mode)[0]
 
         next_mode = Mode(task_list=next_task_ids, entry_configuration=q)
         next_mode.prev_mode = mode
+        next_mode.additional_hash_info = self._conditional_branch_key(next_mode)
 
         sg = self.get_scenegraph_info_for_mode(next_mode)  # type: ignore[attr-defined]
         next_mode.sg = sg
@@ -1412,6 +1422,13 @@ class DependencyGraphMixin(BaseModeLogic):
                     ):
                         tmp = Mode(task_list=next_mode.copy(), entry_configuration=q)
                         tmp.prev_mode = mode
+                        cond_key = []
+                        for r_j, tid_j in enumerate(tmp.task_ids):
+                            g_j = self.tasks[tid_j].goal
+                            if isinstance(g_j, ConditionalGoal):
+                                cond_key.append((r_j, int(tid_j), g_j.matched_index(tmp)))
+                        if cond_key:
+                            tmp.additional_hash_info = tuple(cond_key)
 
                         sg = self.get_scenegraph_info_for_mode(tmp)  # type: ignore[attr-defined]
                         tmp.sg = sg

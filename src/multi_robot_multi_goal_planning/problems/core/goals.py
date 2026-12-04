@@ -91,38 +91,63 @@ class GoalRegion(Goal):
 
 
 class ConditionalGoal(Goal):
-    def __init__(self, conditions, goals):
-        self.conditions = conditions
-        self.goals = goals
+    def __init__(self, conditions, goals, robot_idx: int = 0):
+        self.conditions = [np.asarray(c, dtype=float).reshape(-1) for c in conditions]
+        self.goals = [np.asarray(g, dtype=float).reshape(-1) for g in goals]
+        self.robot_idx = int(robot_idx)
+
+    def _entry_q(self, mode: "Mode") -> Optional[NDArray]:
+        """Configuration of ``self.robot_idx`` when this robot entered its current task."""
+        if mode is None:
+            return None
+        tid = mode.task_ids[self.robot_idx]
+        cur = mode
+        while cur.prev_mode is not None and cur.prev_mode.task_ids[self.robot_idx] == tid:
+            cur = cur.prev_mode
+        if cur.entry_configuration is None:
+            return None
+        return np.asarray(cur.entry_configuration[self.robot_idx], dtype=float).reshape(-1)
+
+    def matched_index(self, mode: "Mode", tolerance: float = 1e-6) -> Optional[int]:
+        entry_q = self._entry_q(mode)
+        if entry_q is None:
+            return None
+        best_idx = None
+        best_dist = float("inf")
+        for idx, c in enumerate(self.conditions):
+            d = float(np.linalg.norm(entry_q - c))
+            if d < tolerance and d < best_dist:
+                best_dist = d
+                best_idx = idx
+        return best_idx
 
     def satisfies_constraints(self, q: NDArray, mode: "Mode", tolerance: float) -> bool:
-        for c, g in zip(self.conditions, self.goals):
-            if (
-                np.linalg.norm(mode.entry_configuration[0] - c) < tolerance
-                and np.linalg.norm(g - q) < tolerance
-            ):
-                return True
-
-        return False
+        idx = self.matched_index(mode, tolerance=max(float(tolerance), 1e-6))
+        if idx is None:
+            return False
+        return bool(np.linalg.norm(self.goals[idx] - q) < tolerance)
 
     def sample(self, mode: "Mode") -> NDArray:
-        for c, g in zip(self.conditions, self.goals):
-            if np.linalg.norm(mode.entry_configuration[0] - c) < 1e-8:
-                return g
-
+        idx = self.matched_index(mode, tolerance=1e-6)
+        if idx is not None:
+            return self.goals[idx]
         raise ValueError("No feasible goal in mode")
 
-    def serialize(self) -> Dict[str, List]:
-        return {
+    def serialize(self) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
             "conditions": [np.asarray(c, dtype=float).tolist() for c in self.conditions],
             "goals": [np.asarray(g, dtype=float).tolist() for g in self.goals],
         }
+        if self.robot_idx != 0:
+            payload["robot_idx"] = self.robot_idx
+        return payload
 
     @classmethod
     def from_data(cls, data):
         return cls(
             [np.asarray(c, dtype=float) for c in data["conditions"]],
             [np.asarray(g, dtype=float) for g in data["goals"]],
+            robot_idx=int(data.get("robot_idx", 0)),
         )
 
 

@@ -520,9 +520,49 @@ def make_cuarms_tabletop_instance(
         above_cands: list[np.ndarray] | None,
     ):
         if approach_lift > 0.0 and above_cands:
-            _add_task(f"pre_{action}_{obj_idx}", robot, None, None, above_cands)
-            _add_task(f"{action}_{obj_idx}", robot, obj_idx, action, cands)
-            _add_task(f"post_{action}_{obj_idx}", robot, None, None, above_cands)
+            if ik_options > 1 and len(cands) > 1 and len(above_cands) == len(cands):
+                # Keep (q_above, q_grasp) 1-to-1 paired and ordered by distance from current_qs[robot].
+                # pre_action exposes the GoalSet choice once; action & post_action lock onto the
+                # matching IK branch via robot-scoped ConditionalGoal.
+                pairs = sorted(
+                    zip(above_cands, cands),
+                    key=lambda pair: float(np.linalg.norm(pair[0] - current_qs[robot])),
+                )[:ik_options]
+                a_list = [p[0] for p in pairs]
+                g_list = [p[1] for p in pairs]
+                instance["tasks"].append(
+                    {
+                        "name": f"pre_{action}_{obj_idx}",
+                        "robot": int(robot),
+                        "q": a_list[0].tolist(),
+                        "q_candidates": [q.tolist() for q in a_list],
+                    }
+                )
+                instance["tasks"].append(
+                    {
+                        "name": f"{action}_{obj_idx}",
+                        "robot": int(robot),
+                        "object": int(obj_idx),
+                        "action": action,
+                        "q": g_list[0].tolist(),
+                        "conditional_from": [q.tolist() for q in a_list],
+                        "conditional_goals": [q.tolist() for q in g_list],
+                    }
+                )
+                instance["tasks"].append(
+                    {
+                        "name": f"post_{action}_{obj_idx}",
+                        "robot": int(robot),
+                        "q": a_list[0].tolist(),
+                        "conditional_from": [q.tolist() for q in g_list],
+                        "conditional_goals": [q.tolist() for q in a_list],
+                    }
+                )
+                current_qs[robot] = a_list[0]
+            else:
+                _add_task(f"pre_{action}_{obj_idx}", robot, None, None, above_cands)
+                _add_task(f"{action}_{obj_idx}", robot, obj_idx, action, cands)
+                _add_task(f"post_{action}_{obj_idx}", robot, None, None, above_cands)
         else:
             _add_task(f"{action}_{obj_idx}", robot, obj_idx, action, cands)
 

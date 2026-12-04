@@ -15,7 +15,11 @@ from multi_robot_multi_goal_planning.problems.planning_env import (
     SequenceMixin,
 )
 from multi_robot_multi_goal_planning.problems.costs.joint_space import JointSpaceLength
-from multi_robot_multi_goal_planning.problems.core.goals import GoalSet, SingleGoal
+from multi_robot_multi_goal_planning.problems.core.goals import (
+    ConditionalGoal,
+    GoalSet,
+    SingleGoal,
+)
 from multi_robot_multi_goal_planning.problems.comotion.scene import CoMotionScene
 from multi_robot_multi_goal_planning.problems.comotion.converted_env import (
     ConvertedDependencyEnvironment,
@@ -267,8 +271,8 @@ def to_comotion_from_mujoco(source):
         raise NotImplementedError("Only geometric problems are converted to CoMotion")
     if type(source.cost) is not JointSpaceLength:
         raise NotImplementedError("Only joint-space costs are exported to CoMotion")
-    if any(type(t.goal) not in (SingleGoal, GoalSet) for t in source.tasks):
-        raise NotImplementedError("Only SingleGoal / GoalSet tasks are exported to CoMotion")
+    if any(type(t.goal) not in (SingleGoal, GoalSet, ConditionalGoal) for t in source.tasks):
+        raise NotImplementedError("Only SingleGoal / GoalSet / ConditionalGoal tasks are exported to CoMotion")
 
     definition = export_mujoco_scene(source)
     if isinstance(source, SequenceMixin):

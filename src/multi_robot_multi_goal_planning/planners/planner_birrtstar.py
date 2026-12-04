@@ -33,6 +33,12 @@ class BidirectionalRRTstar(BaseRRTstar):
 
     def sample_state(self, mode: Mode | None = None) -> State | None:
         """Reseed the selected mode's reverse tree or sample an extension state."""
+        if mode is None and self.goal_set_focus is not None:
+            focus_st = self.goal_set_focus.maybe_sample_focus_state()
+            if focus_st is not None:
+                if self.shortcut_allocator is not None and self.operation.init_sol:
+                    self.shortcut_allocator.resume()
+                return focus_st
         if mode is None:
             mode = self.random_mode()
         if (self.config.p_reseed_transition > 0

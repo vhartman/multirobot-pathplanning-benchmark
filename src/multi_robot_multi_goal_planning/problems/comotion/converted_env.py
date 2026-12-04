@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 from ..core.configuration import config_dist, NpConfiguration, compute_linf_dist_1d
 from ..costs.joint_space import JointSpaceLength
-from ..core.goals import SingleGoal, GoalSet
+from ..core.goals import SingleGoal, GoalSet, ConditionalGoal
 from .scene import CoMotionScene
 from ..core.registry import register
 from ..planning_env import (
@@ -29,8 +29,8 @@ class ConvertedPrimitiveEnvironment(BaseProblem):
             raise NotImplementedError('Only geometric problems are converted')
         if type(source.cost) is not JointSpaceLength:
             raise NotImplementedError('Only joint-space costs are currently exported')
-        if any(type(t.goal) not in (SingleGoal, GoalSet) for t in source.tasks):
-            raise NotImplementedError('Only fixed goals/goal sets are exported')
+        if any(type(t.goal) not in (SingleGoal, GoalSet, ConditionalGoal) for t in source.tasks):
+            raise NotImplementedError('Only fixed goals/goal sets/conditional goals are exported')
         from .from_rai import export_rai_scene
         self.scene = CoMotionScene(export_rai_scene(source))
         for name in ['robots','robot_idx','robot_dims','robot_joints','limits','start_pos','tasks','spec','cost',
@@ -95,7 +95,7 @@ class ConvertedPrimitiveEnvironment(BaseProblem):
         env.start_pos = NpConfiguration(np.array(data['start']), data['slices'])
         env.cost = JointSpaceLength(**data['cost'])
         env.spec = ProblemSpec(**{f.name: f.type(data['spec'][f.name]) for f in fields(ProblemSpec)})
-        goal_types = {'SingleGoal': SingleGoal, 'GoalSet': GoalSet}
+        goal_types = {'SingleGoal': SingleGoal, 'GoalSet': GoalSet, 'ConditionalGoal': ConditionalGoal}
         env.tasks = []
         for saved in data['tasks']:
             record = saved.copy()

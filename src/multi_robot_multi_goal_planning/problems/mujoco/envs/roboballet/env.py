@@ -31,7 +31,7 @@ from ....planning_env import (
 from ....core.configuration import NpConfiguration
 from ....core.registry import register
 from ....core.dependency_graph import DependencyGraph
-from ....core.goals import GoalSet
+from ....core.goals import ConditionalGoal, GoalSet
 from ...base import MujocoEnvironment
 
 
@@ -161,11 +161,16 @@ class _RoboBalletEnvironment(MujocoEnvironment):
         self.tasks = []
         for task in instance.get("tasks", []):
             r = self.robots[task["robot"]]
-            goal = (
-                GoalSet([np.asarray(q, dtype=float) for q in task["q_candidates"]])
-                if "q_candidates" in task
-                else SingleGoal(np.asarray(task["q"], dtype=float))
-            )
+            if "conditional_from" in task and "conditional_goals" in task:
+                goal = ConditionalGoal(
+                    [np.asarray(c, dtype=float) for c in task["conditional_from"]],
+                    [np.asarray(g, dtype=float) for g in task["conditional_goals"]],
+                    robot_idx=int(task["robot"]),
+                )
+            elif "q_candidates" in task and len(task["q_candidates"]) > 1:
+                goal = GoalSet([np.asarray(q, dtype=float) for q in task["q_candidates"]])
+            else:
+                goal = SingleGoal(np.asarray(task["q"], dtype=float))
             kwargs = {}
             if "action" in task:
                 parent = (self.model.site(self.tcp[task["robot"]]).name

@@ -96,6 +96,7 @@ class InformedSampling:
         informed_transitions: bool = False,
         mode_aware_intervals: bool = True,
         local_share: float = 0.0,
+        goal_set_bounds=None,
     ):
         if (isinstance(proposal_batch_size, bool)
                 or not isinstance(proposal_batch_size, int) or proposal_batch_size < 1):
@@ -142,6 +143,7 @@ class InformedSampling:
         if not 0.0 <= local_share <= 1.0:
             raise ValueError("local_share must be in [0, 1]")
         self.local_share = local_share
+        self.goal_set_bounds = goal_set_bounds
         self._transition_mode = None  # the mode a transition sample is requested for
         self._local_path, self._local_len = None, -1  # the path the mode segments below belong to
         self._local_first, self._local_modes, self._local_index = None, None, {}
@@ -1126,13 +1128,21 @@ class InformedSampling:
                 return True
 
             if isinstance(task.goal, GoalSet) and len(task.goal.goals) > 0:
-                feasible_goals = [
-                    g_vec for g_raw in task.goal.goals
-                    if _goal_feasible(g_vec := np.asarray(g_raw, dtype=float).reshape(-1))
-                ]
+                feasible_indices = []
+                feasible_goals = []
+                for g_idx, g_raw in enumerate(task.goal.goals):
+                    g_vec = np.asarray(g_raw, dtype=float).reshape(-1)
+                    if _goal_feasible(g_vec):
+                        feasible_indices.append(g_idx)
+                        feasible_goals.append(g_vec)
                 if not feasible_goals:
                     continue
-                goal = random.choice(feasible_goals)
+                if self.goal_set_bounds is not None:
+                    goal = self.goal_set_bounds.sample_feasible_goal(
+                        task, feasible_indices, feasible_goals
+                    )
+                else:
+                    goal = random.choice(feasible_goals)
             else:
                 goal = np.asarray(task.goal.sample(mode)).reshape(-1)
                 if not _goal_feasible(goal):

@@ -25,7 +25,13 @@ from multi_robot_multi_goal_planning.problems.core.configuration import (
     Configuration,
     batch_config_dist,
 )
-from multi_robot_multi_goal_planning.problems.core.goals import GoalSet, SingleGoal
+from multi_robot_multi_goal_planning.problems.core.goals import (
+    ConditionalGoal,
+    GoalSet,
+    SingleGoal,
+)
+from .goal_set_bounds import GoalSetBounds
+from .goal_set_focus import GoalSetFocusController
 from .sampling_informed import InformedSampling
 from .mode_validation import ModeValidation
 from .baseplanner import BasePlanner
@@ -654,6 +660,18 @@ class BaseRRTConfig:
     defer_rewiring: bool = True  # skip parent search and rewiring until first solution
     prune_rewiring: bool = True  # admissible c_best + h(q, mode) branch-and-bound pruning in find_parent/rewire
     anchor_transition_seeds: str = "auto"  # "auto" (constrained problems) | "always" | "never"
+    goal_set_prior: str = "none"  # "none" | "cpb_soft" | "dp_soft": strictly-positive lower-bound sampling prior
+    goal_set_prior_temp: float = 0.005  # softmax temperature relative to best lower bound
+    goal_set_prior_min_uniform: float = 0.05  # uniform mixture floor (> 0) preserving PC and AO
+    goal_set_prior_arm_weight: float = 0.25  # per-arm DP penalty weight added to CPB marginal (fixes off-critical flatness)
+    goal_set_entry_conditioned: bool = False  # condition pre-solution GoalSet sampling on reached mode entry pose
+    goal_set_lb_pruning: bool = False  # admissible backward-DP remaining-cost lower bound for GoalSet pruning
+    goal_set_focus_prob: float = 0.0  # post-solution share (< 1) of goal-spanning focus samples for alternative IKs
+    goal_set_focus_len: int = 80  # focus samples per alternative-goal episode
+    goal_set_focus_sigma: float = 0.35  # Gaussian std (rad) around rerouted corridor for the active robot
+    goal_set_focus_trans_prob: float = 0.25  # share of focus samples targeting the exact alternative transition
+    goal_set_orphan_bridge: bool = False  # bridge newly-reached alternative-goal roots across the next-mode chasm
+    goal_set_bridge_polish: int = 0  # optional local shortcut proposals when an orphan-root bridge completes (0 = off)
 
 
 class BaseRRTstar(BasePlanner):
@@ -690,6 +708,14 @@ class BaseRRTstar(BasePlanner):
             raise ValueError("shortcut_allocation must be 'fixed' or 'marginal'")
         if config.anchor_transition_seeds not in ("auto", "always", "never"):
             raise ValueError("anchor_transition_seeds must be 'auto', 'always', or 'never'")
+        if config.goal_set_prior not in ("none", "cpb_soft", "dp_soft"):
+            raise ValueError("goal_set_prior must be 'none', 'cpb_soft', or 'dp_soft'")
+        if not np.isfinite(config.goal_set_prior_temp) or config.goal_set_prior_temp <= 0:
+            raise ValueError("goal_set_prior_temp must be finite and positive")
+        if not np.isfinite(config.goal_set_prior_min_uniform) or not (
+            0.0 < config.goal_set_prior_min_uniform <= 1.0
+        ):
+            raise ValueError("goal_set_prior_min_uniform must be in (0, 1]")
         self._edge_check_cache = OrderedDict()
         self.edge_cache_hits = 0
         self.edge_cache_misses = 0
@@ -726,6 +752,29 @@ class BaseRRTstar(BasePlanner):
             kernel = (max_robot_l1_displacement if config.steering_policy == "robot_l1"
                       else max_robot_rms_displacement)
             kernel(np.zeros_like(start.state()), start._array_slice)
+        self.goal_set_bounds = (
+            GoalSetBounds.from_env(
+                self.env,
+                prior_mode=config.goal_set_prior,
+                temp=config.goal_set_prior_temp,
+                min_uniform=config.goal_set_prior_min_uniform,
+                arm_weight=config.goal_set_prior_arm_weight,
+            )
+            if (
+                config.goal_set_prior != "none"
+                or config.goal_set_lb_pruning
+                or config.goal_set_focus_prob > 0.0
+                or config.goal_set_orphan_bridge
+            )
+            else None
+        )
+        self.goal_set_focus = (
+            GoalSetFocusController(self)
+            if (config.goal_set_focus_prob > 0.0 or config.goal_set_orphan_bridge)
+            else None
+        )
+        if self.goal_set_focus is not None and not self.goal_set_focus.enabled():
+            self.goal_set_focus = None
         self.informed = InformedSampling(
             self.env, locally_informed_sampling=self.config.locally_informed_sampling,
             proposal=config.informed_proposal,
@@ -736,6 +785,7 @@ class BaseRRTstar(BasePlanner):
             reuse_affine_geometry=config.informed_reuse_affine_geometry,
             informed_transitions=config.informed_transitions,
             local_share=config.informed_local_share,
+            goal_set_bounds=self.goal_set_bounds if config.goal_set_prior != "none" else None,
         )
         self.start_time = time.time()
         self.costs = []
@@ -1102,6 +1152,7 @@ class BaseRRTstar(BasePlanner):
             )[0]
 
             # need to rewire tree of next mode as well
+            rewired_next = False
             if (
                 not (self.config.defer_rewiring and not self.operation.init_sol)
                 and len(self.trees[next_mode].get_node_ids_subtree(tree)) > 1
@@ -1115,6 +1166,9 @@ class BaseRRTstar(BasePlanner):
                     near_batch=N_near_batch,
                 ):
                     self.update_cost(next_mode, n)
+                    rewired_next = True
+            if self.goal_set_focus is not None and not rewired_next:
+                self.goal_set_focus.maybe_bridge_orphan_root(mode, n, next_mode)
 
     def get_lb_transition_node_id(
         self, modes: List[Mode]
@@ -1390,6 +1444,16 @@ class BaseRRTstar(BasePlanner):
 
         return self.collision_free_sampler.sample(mode, pinned)
 
+    def _sample_task_goal(self, task, mode: Mode) -> NDArray:
+        if self.goal_set_bounds is not None and self.config.goal_set_prior != "none":
+            entry_arr = None
+            if self.config.goal_set_entry_conditioned and not self.operation.init_sol:
+                entry_q = self._mode_entry_q.get(mode)
+                if entry_q is not None:
+                    entry_arr = entry_q.state()
+            return self.goal_set_bounds.sample_goal(task, mode, entry_q=entry_arr)
+        return task.goal.sample(mode)
+
     def sample_transition_configuration(self, mode) -> Configuration | None:
         """
         Samples a collision-free transition configuration for the given mode.
@@ -1428,7 +1492,7 @@ class BaseRRTstar(BasePlanner):
                 return
 
             task = self.env.get_active_task(mode, next_ids)
-            goal = task.goal.sample(mode)
+            goal = self._sample_task_goal(task, mode)
             pinned = {}
             end_idx = 0
             for robot in task.robots:
@@ -2084,7 +2148,7 @@ class BaseRRTstar(BasePlanner):
         cache = getattr(self, "_mode_lb_cache", None)
         if cache is None:
             cache = self._mode_lb_cache = {}
-        key = tuple(mode.task_ids)
+        key = (tuple(mode.task_ids), mode.additional_hash_info)
         if key in cache:
             return cache[key]
         geom = getattr(self.env.cost, "joint_norm_geometry", None)
@@ -2100,9 +2164,26 @@ class BaseRRTstar(BasePlanner):
 
         seq = getattr(self.env, "sequence", None)
         term_ids = getattr(self.env, "_terminal_task_ids", None)
+        gsb = self.goal_set_bounds if self.config.goal_set_lb_pruning else None
         specs = []
+        gs_specs = []
         for r_idx, robot in enumerate(self.env.robots):
             tid = mode.task_ids[r_idx]
+            s_i, e_i = slices[r_idx]
+            if gsb is not None and tid in gsb.robot_bwd_dp[r_idx]:
+                g2d, tails = gsb.robot_bwd_dp[r_idx][tid]
+                task_goal = self.env.tasks[tid].goal
+                if isinstance(task_goal, ConditionalGoal):
+                    mj = task_goal.matched_index(mode)
+                    if mj is not None and mj < g2d.shape[0]:
+                        specs.append((s_i, e_i, g2d[mj], float(tails[mj])))
+                    else:
+                        gs_specs.append((s_i, e_i, g2d, tails))
+                elif g2d.shape[0] == 1:
+                    specs.append((s_i, e_i, g2d[0], float(tails[0])))
+                else:
+                    gs_specs.append((s_i, e_i, g2d, tails))
+                continue
             g_cur = self._extract_robot_single_goal(self.env.tasks[tid], robot)
             if g_cur is None:
                 continue
@@ -2119,9 +2200,8 @@ class BaseRRTstar(BasePlanner):
                 g_term = self._extract_robot_single_goal(self.env.tasks[term_ids[r_idx]], robot)
                 if g_term is not None:
                     tail = _dist(g_cur, g_term)
-            s_i, e_i = slices[r_idx]
             specs.append((s_i, e_i, g_cur, tail))
-        entry = (geom, tuple(specs)) if specs else None
+        entry = (geom, tuple(specs), tuple(gs_specs)) if (specs or gs_specs) else None
         cache[key] = entry
         return entry
 
@@ -2129,7 +2209,7 @@ class BaseRRTstar(BasePlanner):
         entry = self._mode_lb_spec(mode)
         if entry is None:
             return None
-        geom, specs = entry
+        geom, specs, gs_specs = entry
         m = qs_2d.shape[0]
         is_euclid = geom.metric == "euclidean"
         is_max = geom.reduction == "max"
@@ -2142,6 +2222,16 @@ class BaseRRTstar(BasePlanner):
             else:
                 d = np.max(np.abs(diff), axis=1)
             lr = d + tail
+            sum_l += lr
+            if is_max:
+                np.maximum(max_l, lr, out=max_l)
+        for s_i, e_i, g2d, tails in gs_specs:
+            diff = qs_2d[:, None, s_i:e_i] - g2d[None, :, :]
+            if is_euclid:
+                d_mat = np.sqrt(np.einsum("mkd,mkd->mk", diff, diff))
+            else:
+                d_mat = np.max(np.abs(diff), axis=2)
+            lr = np.min(d_mat + tails[None, :], axis=1)
             sum_l += lr
             if is_max:
                 np.maximum(max_l, lr, out=max_l)
@@ -2332,6 +2422,8 @@ class BaseRRTstar(BasePlanner):
         self.costs.append(cost)
         self.times.append(time.time() - self.start_time)
         self.all_paths.append(path)
+        if self.goal_set_focus is not None:
+            self.goal_set_focus.on_new_incumbent(path)
 
         modes = []
         for s in path:
@@ -2555,6 +2647,10 @@ class BaseRRTstar(BasePlanner):
         """Select a mode if needed, then sample a configuration in its tree."""
         if self.shortcut_allocator is not None and self.operation.init_sol:
             self.shortcut_allocator.resume()
+        if mode is None and self.goal_set_focus is not None:
+            focus_st = self.goal_set_focus.maybe_sample_focus_state()
+            if focus_st is not None:
+                return focus_st
         if mode is None:
             mode = self.random_mode()
         q = self._sample_config_fn(mode)
