@@ -34,9 +34,13 @@ def _goal_list(task) -> Optional[List[NDArray]]:
     return None
 
 
-def _pair_dist_matrix(a: NDArray, b: NDArray, is_euclid: bool) -> NDArray:
+def _pair_dist_matrix(
+    a: NDArray, b: NDArray, is_euclid: bool, scales: Optional[NDArray] = None
+) -> NDArray:
     """Pairwise distances between rows of ``a`` (N, d) and ``b`` (M, d)."""
     diff = a[:, None, :] - b[None, :, :]
+    if scales is not None:
+        diff = diff * scales[None, None, :]
     if is_euclid:
         return np.sqrt(np.einsum("ijk,ijk->ij", diff, diff))
     return np.max(np.abs(diff), axis=2)
@@ -81,6 +85,12 @@ class GoalSetBounds:
         self._robot_slices: List[Tuple[int, int]] = [
             tuple(int(x) for x in s) for s in env.get_start_pos()._array_slice
         ]
+        self._robot_scales: List[Optional[NDArray]] = [None] * len(env.robots)
+        if self.geom is not None and getattr(self.geom, "joint_scales", None) is not None:
+            full_s = env.cost.scale_vector(len(self._start_q))
+            self._robot_scales = [
+                np.ascontiguousarray(full_s[s:e]) for (s, e) in self._robot_slices
+            ]
 
         # Pre-extracted goal arrays per task id: task_id -> list of (r_idx, goals_2d (K, d_r))
         self._task_robot_goals: Dict[int, List[Tuple[int, NDArray]]] = {}
@@ -265,7 +275,9 @@ class GoalSetBounds:
             for i in range(m - 1):
                 k_prev, g_prev = chain[i]
                 k_nxt, g_nxt = chain[i + 1]
-                dmat = _pair_dist_matrix(g_prev, g_nxt, self.is_euclid)
+                dmat = _pair_dist_matrix(
+                    g_prev, g_nxt, self.is_euclid, self._robot_scales[r_idx]
+                )
                 nxt_goal = self.env.tasks[k_nxt].goal
                 if isinstance(nxt_goal, ConditionalGoal):
                     conds = np.vstack(nxt_goal.conditions)
@@ -311,7 +323,9 @@ class GoalSetBounds:
             q0 = self._start_q[s_i:e_i][None, :]
             fwd_list: List[NDArray] = []
             backptr: List[NDArray] = []
-            d0 = _pair_dist_matrix(q0, chain[0][1], self.is_euclid)[0]
+            d0 = _pair_dist_matrix(
+                q0, chain[0][1], self.is_euclid, self._robot_scales[r_idx]
+            )[0]
             fwd_list.append(d0)
             backptr.append(np.full(chain[0][1].shape[0], -1, dtype=np.int64))
             for i in range(1, m):
@@ -347,7 +361,9 @@ class GoalSetBounds:
                 continue
             step_parts: List[Tuple[int, int, NDArray]] = []
             for r_idx, g2d in parts:
-                dmat = _pair_dist_matrix(prev_g2d[r_idx], g2d, self.is_euclid)
+                dmat = _pair_dist_matrix(
+                    prev_g2d[r_idx], g2d, self.is_euclid, self._robot_scales[r_idx]
+                )
                 if prev_tid[r_idx] == -1:
                     step_parts.append((r_idx, -1, dmat[0]))
                 else:
@@ -586,6 +602,9 @@ class GoalSetBounds:
             g2d, tails = bwd_entry
             s_i, e_i = self._robot_slices[r_idx]
             diff = g2d - entry_q[s_i:e_i][None, :]
+            sc = self._robot_scales[r_idx]
+            if sc is not None:
+                diff = diff * sc[None, :]
             if self.is_euclid:
                 d = np.sqrt(np.einsum("ij,ij->i", diff, diff))
             else:

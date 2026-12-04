@@ -2182,10 +2182,17 @@ class BaseRRTstar(BasePlanner):
         slices = self.env.get_start_pos()._array_slice
         is_euclid = geom.metric == "euclidean"
 
-        def _dist(a, b):
+        def _dist(a, b, sc=None):
             diff = a - b
+            if sc is not None:
+                diff = diff * sc
             return float(np.linalg.norm(diff)) if is_euclid else float(np.max(np.abs(diff)))
 
+        full_scales = (
+            self.env.cost.scale_vector(len(self.env.get_start_pos().state()))
+            if getattr(geom, "joint_scales", None) is not None
+            else None
+        )
         seq = getattr(self.env, "sequence", None)
         term_ids = getattr(self.env, "_terminal_task_ids", None)
         gsb = self.goal_set_bounds if self.config.goal_set_lb_pruning else None
@@ -2194,19 +2201,20 @@ class BaseRRTstar(BasePlanner):
         for r_idx, robot in enumerate(self.env.robots):
             tid = mode.task_ids[r_idx]
             s_i, e_i = slices[r_idx]
+            sc_r = full_scales[s_i:e_i] if full_scales is not None else None
             if gsb is not None and tid in gsb.robot_bwd_dp[r_idx]:
                 g2d, tails = gsb.robot_bwd_dp[r_idx][tid]
                 task_goal = self.env.tasks[tid].goal
                 if isinstance(task_goal, ConditionalGoal):
                     mj = task_goal.matched_index(mode)
                     if mj is not None and mj < g2d.shape[0]:
-                        specs.append((s_i, e_i, g2d[mj], float(tails[mj])))
+                        specs.append((s_i, e_i, g2d[mj], float(tails[mj]), sc_r))
                     else:
-                        gs_specs.append((s_i, e_i, g2d, tails))
+                        gs_specs.append((s_i, e_i, g2d, tails, sc_r))
                 elif g2d.shape[0] == 1:
-                    specs.append((s_i, e_i, g2d[0], float(tails[0])))
+                    specs.append((s_i, e_i, g2d[0], float(tails[0]), sc_r))
                 else:
-                    gs_specs.append((s_i, e_i, g2d, tails))
+                    gs_specs.append((s_i, e_i, g2d, tails, sc_r))
                 continue
             g_cur = self._extract_robot_single_goal(self.env.tasks[tid], robot)
             if g_cur is None:
@@ -2218,13 +2226,13 @@ class BaseRRTstar(BasePlanner):
                 for next_tid in seq[pos + 1 :]:
                     next_g = self._extract_robot_single_goal(self.env.tasks[next_tid], robot)
                     if next_g is not None:
-                        tail += _dist(prev_g, next_g)
+                        tail += _dist(prev_g, next_g, sc_r)
                         prev_g = next_g
             elif term_ids is not None and tid != term_ids[r_idx]:
                 g_term = self._extract_robot_single_goal(self.env.tasks[term_ids[r_idx]], robot)
                 if g_term is not None:
-                    tail = _dist(g_cur, g_term)
-            specs.append((s_i, e_i, g_cur, tail))
+                    tail = _dist(g_cur, g_term, sc_r)
+            specs.append((s_i, e_i, g_cur, tail, sc_r))
         entry = (geom, tuple(specs), tuple(gs_specs)) if (specs or gs_specs) else None
         cache[key] = entry
         return entry
@@ -2239,8 +2247,10 @@ class BaseRRTstar(BasePlanner):
         is_max = geom.reduction == "max"
         sum_l = np.zeros(m, dtype=float)
         max_l = np.zeros(m, dtype=float) if is_max else None
-        for s_i, e_i, g_cur, tail in specs:
+        for s_i, e_i, g_cur, tail, sc_r in specs:
             diff = qs_2d[:, s_i:e_i] - g_cur
+            if sc_r is not None:
+                diff = diff * sc_r
             if is_euclid:
                 d = np.sqrt(np.einsum("ij,ij->i", diff, diff))
             else:
@@ -2249,8 +2259,10 @@ class BaseRRTstar(BasePlanner):
             sum_l += lr
             if is_max:
                 np.maximum(max_l, lr, out=max_l)
-        for s_i, e_i, g2d, tails in gs_specs:
+        for s_i, e_i, g2d, tails, sc_r in gs_specs:
             diff = qs_2d[:, None, s_i:e_i] - g2d[None, :, :]
+            if sc_r is not None:
+                diff = diff * sc_r[None, None, :]
             if is_euclid:
                 d_mat = np.sqrt(np.einsum("mkd,mkd->mk", diff, diff))
             else:

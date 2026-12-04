@@ -122,7 +122,9 @@ class InformedSampling:
         self.lower, self.upper = joint_bounds(env)
         geometry = env.cost.joint_norm_geometry
         self.cost_settings = ((geometry.metric == "euclidean", geometry.reduction == "max")
-                              if geometry is not None and geometry.sum_weight == 0.01
+                              if geometry is not None
+                              and geometry.sum_weight == 0.01
+                              and geometry.joint_scales is None
                               else None)
         if proposal == "hit_and_run" and self.cost_settings is not None:
             warm_joint_cost_kernel()
@@ -679,9 +681,16 @@ class InformedSampling:
                 and isinstance(self.env.start_pos, NpConfiguration)):
             # JointSpaceLength's own batch bound, on the arrays it would build from Configuration objects (bit-identical).
             slices = self.env.start_pos._array_slice
-            costs = sum(_batch_config_cost_impl(rows - np.asarray(endpoint, dtype=np.float64), slices,
-                                                cost.metric, cost.reduction, cost.sum_weight)
-                        for endpoint in endpoints)
+            scales = cost.scale_vector(rows.shape[1]) if cost.joint_scales is not None else None
+            if scales is not None:
+                costs = sum(_batch_config_cost_impl(
+                    (rows - np.asarray(endpoint, dtype=np.float64)) * scales, slices,
+                    cost.metric, cost.reduction, cost.sum_weight)
+                    for endpoint in endpoints)
+            else:
+                costs = sum(_batch_config_cost_impl(rows - np.asarray(endpoint, dtype=np.float64), slices,
+                                                    cost.metric, cost.reduction, cost.sum_weight)
+                            for endpoint in endpoints)
             return rows[np.isfinite(costs) & (costs < budget)]
         candidates = [self.env.start_pos.from_flat(row) for row in rows]
         costs = sum(np.asarray(self.env.cost.batch_lower_bound(

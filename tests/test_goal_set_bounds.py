@@ -240,3 +240,41 @@ def test_obstacle_misled_ik_switches_to_true_optimum():
     assert final_cost < 4.5, f"Expected switch to g1 (~4.04), got {final_cost:.2f}"
 
 
+def test_velocity_scaled_time_cost_and_4yaw_cuarms():
+    """Verify JointSpaceLength(joint_scales=1/v_max) and 4-yaw cuArms GoalSet + ConditionalGoal."""
+    from multi_robot_multi_goal_planning.problems import get_env_by_name
+    from multi_robot_multi_goal_planning.problems.costs.joint_space import JointSpaceLength
+    from multi_robot_multi_goal_planning.problems.core.goals import ConditionalGoal, GoalSet
+
+    v_max = np.array([2.175, 2.175, 2.175, 2.175, 2.61, 2.61, 2.61], dtype=float)
+    cost = JointSpaceLength(
+        metric="max", reduction="max", sum_weight=0.01, joint_scales=tuple(1.0 / v_max)
+    )
+    env = get_env_by_name(
+        "cuarms.hold",
+        robots=2,
+        seed=0,
+        geometry="panda_spheres",
+        approach_lift=0.12,
+        ik_options=4,
+        grasp_yaws=4,
+    )
+    try:
+        env.cost = cost
+        gs_sizes = [len(t.goal.goals) for t in env.tasks if isinstance(t.goal, GoalSet)]
+        cg_count = sum(isinstance(t.goal, ConditionalGoal) for t in env.tasks)
+        assert len(gs_sizes) == 2 and all(s >= 4 for s in gs_sizes)
+        assert cg_count == 4
+        gsb = GoalSetBounds.from_env(env, prior_mode="cpb_soft", temp=0.005, min_uniform=0.05)
+        assert gsb is not None and gsb.is_dag and np.isfinite(gsb.best_bound)
+        # Verify edge_cost scales exact max_j |dq_j| / v_max[j]
+        q0 = env.start_pos
+        q1_arr = q0.state().copy()
+        q1_arr[0] += 2.175  # 1.0 s on joint 0
+        q1 = q0.from_flat(q1_arr)
+        assert np.isclose(cost.edge_cost(q0, q1), 1.01, atol=1e-9)
+        assert gsb.best_bound < 10.0
+    finally:
+        env.close()
+
+

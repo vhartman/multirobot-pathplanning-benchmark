@@ -318,12 +318,13 @@ def make_cuarms_tabletop_instance(
     start_pose=None,
     cuarms_data=None,
     approach_lift: float = 0.0,
+    grasp_yaws: int = 1,
 ) -> dict:
     """Build a cuArms-exact tabletop instance (pack, unpack, stack, hold, or pick_and_place)."""
     if kind not in ("pack", "unpack", "stack", "hold", "pick_and_place"):
         raise ValueError(f"Unsupported cuArms tabletop kind: {kind!r}")
-    if seed < 0 or ik_options < 1 or approach_lift < 0.0:
-        raise ValueError("seed must be nonnegative, ik_options >= 1, and approach_lift >= 0")
+    if seed < 0 or ik_options < 1 or approach_lift < 0.0 or grasp_yaws < 1:
+        raise ValueError("seed must be nonnegative, ik_options >= 1, grasp_yaws >= 1, and approach_lift >= 0")
 
     cuarms_root = resolve_cuarms_data(cuarms_data)
 
@@ -490,6 +491,8 @@ def make_cuarms_tabletop_instance(
                 sg[f"block_{idx}"] = ("world", tuple(o["start"]), tuple(o["start_quat"]))
         return sg
 
+    max_goal_opts = max(ik_options, 2 * grasp_yaws) if grasp_yaws > 1 else ik_options
+
     def _add_task(
         name: str,
         robot: int,
@@ -506,9 +509,9 @@ def make_cuarms_tabletop_instance(
         if action is not None:
             entry["object"] = int(obj_idx)
             entry["action"] = action
-        if ik_options > 1:
+        if max_goal_opts > 1 and len(cands) > 1:
             ordered = sorted(cands, key=lambda q: np.linalg.norm(q - current_qs[robot]))
-            entry["q_candidates"] = [q.tolist() for q in ordered[:ik_options]]
+            entry["q_candidates"] = [q.tolist() for q in ordered[:max_goal_opts]]
         instance["tasks"].append(entry)
         current_qs[robot] = chosen
 
@@ -520,14 +523,14 @@ def make_cuarms_tabletop_instance(
         above_cands: list[np.ndarray] | None,
     ):
         if approach_lift > 0.0 and above_cands:
-            if ik_options > 1 and len(cands) > 1 and len(above_cands) == len(cands):
+            if max_goal_opts > 1 and len(cands) > 1 and len(above_cands) == len(cands):
                 # Keep (q_above, q_grasp) 1-to-1 paired and ordered by distance from current_qs[robot].
                 # pre_action exposes the GoalSet choice once; action & post_action lock onto the
                 # matching IK branch via robot-scoped ConditionalGoal.
                 pairs = sorted(
                     zip(above_cands, cands),
                     key=lambda pair: float(np.linalg.norm(pair[0] - current_qs[robot])),
-                )[:ik_options]
+                )[:max_goal_opts]
                 a_list = [p[0] for p in pairs]
                 g_list = [p[1] for p in pairs]
                 instance["tasks"].append(
@@ -568,6 +571,61 @@ def make_cuarms_tabletop_instance(
 
     if approach_lift > 0.0:
         instance["approach_lift"] = float(approach_lift)
+    if grasp_yaws > 1:
+        instance["grasp_yaws"] = int(grasp_yaws)
+
+    def _solve_symmetric_yaw_candidates(
+        robot: int,
+        pos: np.ndarray,
+        base_yaw: float,
+        R_obj: np.ndarray,
+        *,
+        resting_objects: dict,
+        held_object: tuple[int, np.ndarray, np.ndarray] | None,
+        current_q: np.ndarray,
+        obj_idx_after: int | None,
+    ) -> tuple[list[np.ndarray], list[np.ndarray] | None, np.ndarray | None]:
+        """Solve top-down IKs for 1 yaw (legacy) or across all symmetric 90-deg cube yaws."""
+        if grasp_yaws <= 1:
+            best_c: list[np.ndarray] = []
+            best_a: list[np.ndarray] | None = None
+            best_r = None
+            for k in range(4):
+                rot = _tool_rot_down(base_yaw + k * np.pi / 2.0)
+                ha = (obj_idx_after, np.zeros(3), quaternion(rot.T @ R_obj)) if obj_idx_after is not None else None
+                cands, above = _solve_topdown_ik_candidates(
+                    env, robot, pos, rot,
+                    resting_objects=resting_objects, held_object=held_object,
+                    rng=rng, current_q=current_q, ik_options=ik_options,
+                    approach_lift=approach_lift, held_after=ha,
+                )
+                if len(cands) > len(best_c):
+                    best_c, best_a, best_r = cands, above, rot
+                if len(best_c) >= ik_options:
+                    break
+            return best_c, best_a, best_r
+
+        per_yaw = max(1, (max_goal_opts + min(4, grasp_yaws) - 1) // min(4, grasp_yaws))
+        all_c: list[np.ndarray] = []
+        all_a: list[np.ndarray] | None = [] if approach_lift > 0.0 else None
+        first_rot = None
+        for k in range(min(4, grasp_yaws)):
+            rot = _tool_rot_down(base_yaw + k * np.pi / 2.0)
+            ha = (obj_idx_after, np.zeros(3), quaternion(rot.T @ R_obj)) if obj_idx_after is not None else None
+            cands, above = _solve_topdown_ik_candidates(
+                env, robot, pos, rot,
+                resting_objects=resting_objects, held_object=held_object,
+                rng=rng, current_q=current_q, ik_options=per_yaw,
+                approach_lift=approach_lift, held_after=ha,
+            )
+            if cands and first_rot is None:
+                first_rot = rot
+            for idx_c, q_c in enumerate(cands):
+                if all(float(np.linalg.norm(q_c - prev)) > 0.25 for prev in all_c):
+                    all_c.append(q_c)
+                    if all_a is not None and above is not None:
+                        all_a.append(above[idx_c])
+        return all_c, all_a, first_rot
 
     try:
         if kind == "hold":
@@ -578,28 +636,11 @@ def make_cuarms_tabletop_instance(
                 o = objects_data[i]
                 base_yaw = _quat_to_yaw(o["start_quat"])
                 R_obj_start = _quat_to_matrix(o["start_quat"])
-                best_cands: list[np.ndarray] = []
-                best_above: list[np.ndarray] | None = None
-                for k in range(4):
-                    rot = _tool_rot_down(base_yaw + k * np.pi / 2.0)
-                    rel_q = quaternion(rot.T @ R_obj_start)
-                    cands, above = _solve_topdown_ik_candidates(
-                        env,
-                        robot,
-                        np.asarray(o["start"]),
-                        rot,
-                        resting_objects=resting,
-                        held_object=None,
-                        rng=rng,
-                        current_q=current_qs[robot],
-                        ik_options=ik_options,
-                        approach_lift=approach_lift,
-                        held_after=(i, np.zeros(3), rel_q),
-                    )
-                    if len(cands) > len(best_cands):
-                        best_cands, best_above = cands, above
-                    if len(best_cands) >= ik_options:
-                        break
+                best_cands, best_above, _ = _solve_symmetric_yaw_candidates(
+                    robot, np.asarray(o["start"]), base_yaw, R_obj_start,
+                    resting_objects=resting, held_object=None,
+                    current_q=current_qs[robot], obj_idx_after=i,
+                )
                 if not best_cands:
                     raise RuntimeError(f"No hold pick IK for robot {robot}, {oid}")
                 _add_action_with_approach("pick", robot, i, best_cands, best_above)
@@ -688,29 +729,11 @@ def make_cuarms_tabletop_instance(
                     for robot in arm_order:
                         base_yaw = _quat_to_yaw(o["start_quat"])
                         R_obj_start = _quat_to_matrix(o["start_quat"])
-                        pick_cands: list[np.ndarray] = []
-                        pick_above: list[np.ndarray] | None = None
-                        pick_rot = None
-                        for k in range(4):
-                            rot = _tool_rot_down(base_yaw + k * np.pi / 2.0)
-                            rel_q_try = quaternion(rot.T @ R_obj_start)
-                            cands, above = _solve_topdown_ik_candidates(
-                                env,
-                                robot,
-                                np.asarray(o["start"]),
-                                rot,
-                                resting_objects=resting,
-                                held_object=None,
-                                rng=rng,
-                                current_q=current_qs[robot],
-                                ik_options=ik_options,
-                                approach_lift=approach_lift,
-                                held_after=(i, np.zeros(3), rel_q_try),
-                            )
-                            if len(cands) > len(pick_cands):
-                                pick_cands, pick_above, pick_rot = cands, above, rot
-                            if len(pick_cands) >= ik_options:
-                                break
+                        pick_cands, pick_above, pick_rot = _solve_symmetric_yaw_candidates(
+                            robot, np.asarray(o["start"]), base_yaw, R_obj_start,
+                            resting_objects=resting, held_object=None,
+                            current_q=current_qs[robot], obj_idx_after=i,
+                        )
                         if not pick_cands or pick_rot is None:
                             continue
 
@@ -758,20 +781,28 @@ def make_cuarms_tabletop_instance(
                                     continue
 
                             R_obj_goal = _quat_to_matrix(goal_q)
-                            rot_place = R_obj_goal @ rel_R.T
-                            place_cands, place_above = _solve_topdown_ik_candidates(
-                                env,
-                                robot,
-                                np.asarray(goal_p),
-                                rot_place,
-                                resting_objects=resting,
-                                held_object=(i, np.zeros(3), rel_q),
-                                rng=rng,
-                                current_q=pick_cands[0],
-                                ik_options=ik_options,
-                                approach_lift=approach_lift,
-                                held_after=None,
-                            )
+                            if grasp_yaws > 1:
+                                goal_yaw = _quat_to_yaw(goal_q)
+                                place_cands, place_above, _ = _solve_symmetric_yaw_candidates(
+                                    robot, np.asarray(goal_p), goal_yaw, R_obj_goal,
+                                    resting_objects=resting, held_object=(i, np.zeros(3), rel_q),
+                                    current_q=pick_cands[0], obj_idx_after=None,
+                                )
+                            else:
+                                rot_place = R_obj_goal @ rel_R.T
+                                place_cands, place_above = _solve_topdown_ik_candidates(
+                                    env,
+                                    robot,
+                                    np.asarray(goal_p),
+                                    rot_place,
+                                    resting_objects=resting,
+                                    held_object=(i, np.zeros(3), rel_q),
+                                    rng=rng,
+                                    current_q=pick_cands[0],
+                                    ik_options=ik_options,
+                                    approach_lift=approach_lift,
+                                    held_after=None,
+                                )
                             if place_cands:
                                 o["goal"] = goal_p
                                 o["goal_quat"] = goal_q

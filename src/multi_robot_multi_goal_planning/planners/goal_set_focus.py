@@ -347,6 +347,15 @@ class GoalSetFocusController:
                 if self.planner.config.remove_redundant_nodes
                 else pol_path
             )
+            # Ensure any newly-created ConditionalGoal branch modes exist in planner.trees
+            tree_type = type(next(iter(self.planner.trees.values())))
+            for st in final:
+                if st.mode not in self.planner.trees:
+                    self.planner.modes.append(st.mode)
+                    self.planner._mode_entry_q[st.mode] = st.q
+                    self.planner.add_tree(st.mode, tree_type)
+                    if hasattr(self.planner.trees[st.mode], "connected"):
+                        self.planner.trees[st.mode].connected = True
             self.planner.update_results_tracking(c_best, final)
             self.planner.tree_extension(final)
             return True

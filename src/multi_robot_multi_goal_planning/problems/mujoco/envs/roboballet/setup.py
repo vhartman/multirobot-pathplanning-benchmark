@@ -16,7 +16,8 @@ def make_instance(assets, *, kind="welding", robots=None, targets=40,
                   episode=0, objects=None, seed=0, ik_attempts=12,
                   geometry="source", workpiece_geometry="boxes", drop_uncovered=False,
                   variant="default", ik_options=None, start_pose=None,
-                  include_table=None, cuarms_data=None, approach_lift=0.0):
+                  include_table=None, cuarms_data=None, approach_lift=0.0,
+                  grasp_yaws=1):
     """Build a scene description in memory; no files are written.
 
     Welding uses a released target episode and 4 or 8 robots. Pack/unpack use
@@ -62,6 +63,7 @@ def make_instance(assets, *, kind="welding", robots=None, targets=40,
             start_pose=start_pose,
             cuarms_data=cuarms_data,
             approach_lift=float(approach_lift),
+            grasp_yaws=int(grasp_yaws),
         )
     if kind in ("pack", "unpack"):
         if robots not in (None, 2):

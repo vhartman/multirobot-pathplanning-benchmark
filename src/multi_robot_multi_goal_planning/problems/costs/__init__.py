@@ -6,12 +6,15 @@ from .base import MotionCost, configuration, coordinates, endpoint_pairs
 
 def serialize_cost(cost: MotionCost) -> dict:
     if isinstance(cost, JointSpaceLength):
-        return {
+        out = {
             "type": "joint",
             "metric": cost.metric,
             "reduction": cost.reduction,
             "sum_weight": float(cost.sum_weight),
         }
+        if cost.joint_scales is not None:
+            out["joint_scales"] = list(cost.joint_scales)
+        return out
     from .workspace import WorkspaceLength
 
     if isinstance(cost, WorkspaceLength):
