@@ -636,6 +636,7 @@ class BaseRRTConfig:
     
     # BidirectionalRRTstar
     transition_nodes: int = 10
+    lazy_init_transition_seeds: bool = True  # pre-solution: seed lazily per mode, top up as forward tree grows
     p_reseed_transition: float = 0.0
     birrtstar_version: int = 2
     stepsize: float = 0
@@ -1566,7 +1567,9 @@ class BaseRRTstar(BasePlanner):
                             if eq is not None:
                                 entry_arr = eq.state()
                         w = (
-                            self.goal_set_bounds.weights_for_task_conditioned(task, entry_arr)
+                            self.goal_set_bounds.weights_for_task_conditioned(
+                                task, entry_arr, mode_id=mode.id
+                            )
                             if entry_arr is not None
                             else self.goal_set_bounds.weights_for_task(task)
                         )
@@ -2631,48 +2634,67 @@ class BaseRRTstar(BasePlanner):
             p = [inv_prob / total_inverse for inv_prob in inverse_probabilities]
 
         elif mode_sampling_type == "frontier":
-        # else:
-            # not working for unordered envs
-            frontier_modes = set()
-
-            reached_modes = set(self.modes)
-            for m in self.modes:
-                if not any(successor in reached_modes for successor in m.next_modes):
-                    frontier_modes.add(m)
+            cache_key = (Mode.graph_version, num_modes, self.modes[-1].id)
+            if getattr(self, "_frontier_cache_key", None) != cache_key:
+                reached_modes = set(self.modes)
+                frontier_list = []
+                non_frontier_list = []
+                for m in self.modes:
+                    if any(s in reached_modes for s in m.next_modes):
+                        non_frontier_list.append(m)
+                    else:
+                        frontier_list.append(m)
+                if len(frontier_list) > 1:
+                    depths = []
+                    for m in frontier_list:
+                        d = 0
+                        cur = m
+                        while cur.prev_mode is not None:
+                            d += 1
+                            cur = cur.prev_mode
+                        depths.append(d)
+                    max_d = max(depths)
+                    deepest_frontier = [
+                        m for m, d in zip(frontier_list, depths) if d == max_d
+                    ]
+                    shallow_frontier = [
+                        m for m, d in zip(frontier_list, depths) if d < max_d
+                    ]
+                else:
+                    deepest_frontier = frontier_list
+                    shallow_frontier = []
+                self._frontier_cache_key = cache_key
+                self._frontier_list = frontier_list
+                self._deepest_frontier = deepest_frontier
+                self._shallow_frontier = shallow_frontier
+                self._non_frontier_list = non_frontier_list
+            else:
+                frontier_list = self._frontier_list
+                deepest_frontier = self._deepest_frontier
+                shallow_frontier = self._shallow_frontier
+                non_frontier_list = self._non_frontier_list
 
             p_frontier = self.config.frontier_mode_sampling_probability
-            # p_frontier = self.config.mode_sampling
-            p_remaining = 1 - p_frontier
+            if not non_frontier_list or (frontier_list and random.random() < p_frontier):
+                # Prefer the deepest frontier branch while keeping strictly positive
+                # probability on shallower frontier branches (preserving PC).
+                if shallow_frontier and random.random() < 0.15:
+                    return random.choice(shallow_frontier)
+                return random.choice(deepest_frontier)
 
+            # Non-frontier branch (probability 1 - p_frontier): inversely weighted by subtree size
             total_nodes = sum(
-                self.trees[mode].get_number_of_nodes_in_tree() for mode in self.modes
+                self.trees[m].get_number_of_nodes_in_tree() for m in self.modes
             )
-            # Calculate probabilities inversely proportional to node counts
-            subtree_lengths = {
-                mode: len(self.trees[mode].subtree) for mode in self.modes
-            }
-            inverse_probabilities = [
-                1 - (subtree_lengths[mode] / total_nodes)
-                for mode in self.modes
-                if mode not in frontier_modes
+            if total_nodes <= 0:
+                return random.choice(non_frontier_list)
+            weights = [
+                max(0.0, 1.0 - (len(self.trees[m].subtree) / total_nodes))
+                for m in non_frontier_list
             ]
-            total_inverse = sum(inverse_probabilities)
-
-            p = []
-
-            # print(len(frontier_modes))
-
-            for m in self.modes:
-                if m in frontier_modes:
-                    tmp = p_frontier / len(frontier_modes)
-                else:
-                    tmp = (
-                        (1 - (subtree_lengths[m] / total_nodes))
-                        / total_inverse
-                        * p_remaining
-                    )
-
-                p.append(tmp)
+            if sum(weights) <= 0.0:
+                return random.choice(non_frontier_list)
+            return random.choices(non_frontier_list, weights=weights, k=1)[0]
 
         # print(len(self.modes), sum(p))
 

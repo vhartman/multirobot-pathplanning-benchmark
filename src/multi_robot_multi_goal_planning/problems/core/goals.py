@@ -95,6 +95,8 @@ class ConditionalGoal(Goal):
         self.conditions = [np.asarray(c, dtype=float).reshape(-1) for c in conditions]
         self.goals = [np.asarray(g, dtype=float).reshape(-1) for g in goals]
         self.robot_idx = int(robot_idx)
+        self._cond_mat = np.ascontiguousarray(np.vstack(self.conditions)) if self.conditions else None
+        self._match_cache: Dict[Tuple[int, float], Optional[int]] = {}
 
     def _entry_q(self, mode: "Mode") -> Optional[NDArray]:
         """Configuration of ``self.robot_idx`` when this robot entered its current task."""
@@ -109,23 +111,29 @@ class ConditionalGoal(Goal):
         return np.asarray(cur.entry_configuration[self.robot_idx], dtype=float).reshape(-1)
 
     def matched_index(self, mode: "Mode", tolerance: float = 1e-6) -> Optional[int]:
+        if mode is None or self._cond_mat is None:
+            return None
+        key = (mode.id, float(tolerance))
+        if key in self._match_cache:
+            return self._match_cache[key]
         entry_q = self._entry_q(mode)
         if entry_q is None:
             return None
-        best_idx = None
-        best_dist = float("inf")
-        for idx, c in enumerate(self.conditions):
-            d = float(np.linalg.norm(entry_q - c))
-            if d < tolerance and d < best_dist:
-                best_dist = d
-                best_idx = idx
-        return best_idx
+        diff = self._cond_mat - entry_q
+        d2 = np.einsum("ij,ij->i", diff, diff)
+        best_idx = int(np.argmin(d2))
+        res = best_idx if float(d2[best_idx]) < float(tolerance) * float(tolerance) else None
+        if len(self._match_cache) >= 8192:
+            self._match_cache.clear()
+        self._match_cache[key] = res
+        return res
 
     def satisfies_constraints(self, q: NDArray, mode: "Mode", tolerance: float) -> bool:
         idx = self.matched_index(mode, tolerance=max(float(tolerance), 1e-6))
         if idx is None:
             return False
-        return bool(np.linalg.norm(self.goals[idx] - q) < tolerance)
+        diff = self.goals[idx] - q
+        return bool(float(np.dot(diff, diff)) < float(tolerance) * float(tolerance))
 
     def sample(self, mode: "Mode") -> NDArray:
         idx = self.matched_index(mode, tolerance=1e-6)
@@ -154,8 +162,19 @@ class ConditionalGoal(Goal):
 class GoalSet(Goal):
     def __init__(self, goals):
         self.goals = goals
+        self._goals_mat = (
+            np.ascontiguousarray(
+                np.vstack([np.asarray(g, dtype=float).reshape(-1) for g in goals])
+            )
+            if len(goals) > 0
+            else None
+        )
 
     def satisfies_constraints(self, q: NDArray, mode: "Mode", tolerance: float) -> bool:
+        if self._goals_mat is not None and len(self._goals_mat) == len(self.goals):
+            diff = self._goals_mat - q
+            d2 = np.einsum("ij,ij->i", diff, diff)
+            return bool(float(np.min(d2)) < float(tolerance) * float(tolerance))
         for g in self.goals:
             if np.linalg.norm(g - q) < tolerance:
                 return True

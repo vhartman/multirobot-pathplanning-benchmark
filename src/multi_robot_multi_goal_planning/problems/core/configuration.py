@@ -127,6 +127,32 @@ def compute_sliced_euclidean_dists(diff: NDArray, slices: NDArray) -> NDArray:
 
 
 @jit(
+    (float64[:, :], int64[:, :]),
+    nopython=True,
+    fastmath=True,
+    boundscheck=False,
+    cache=True,
+)
+def compute_sliced_max_dists(diff: NDArray, slices: NDArray) -> NDArray:
+    """Compute per-robot L-infinity distances for sliced configurations."""
+    num_slices = len(slices)
+    num_samples = diff.shape[0]
+    dists = np.empty((num_slices, num_samples), dtype=np.float64)
+
+    for i in range(num_slices):
+        s, e = slices[i]
+        for j in range(num_samples):
+            max_val = 0.0
+            for k in range(s, e):
+                v = abs(diff[j, k])
+                if v > max_val:
+                    max_val = v
+            dists[i, j] = max_val
+
+    return dists
+
+
+@jit(
     float64[:](float64[:, :]),
     nopython=True,
     fastmath=True,
@@ -533,9 +559,7 @@ def _batch_config_cost_impl(
     if metric == "euclidean":
         all_robot_dists = compute_sliced_euclidean_dists(diff, agent_slices)
     else:
-        all_robot_dists = np.zeros((len(agent_slices), diff.shape[0]))
-        for i, (s, e) in enumerate(agent_slices):
-            all_robot_dists[i, :] = np.max(np.abs(diff[:, s:e]), axis=1)
+        all_robot_dists = compute_sliced_max_dists(diff, agent_slices)
 
     if reduction == "max":
         return compute_max_sum_reduction(all_robot_dists, w)

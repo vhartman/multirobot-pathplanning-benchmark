@@ -1,4 +1,5 @@
 from typing import List
+from multi_robot_multi_goal_planning.problems.core.goals import GoalSet
 from multi_robot_multi_goal_planning.problems.planning_env import (
     BaseProblem,
     Mode,
@@ -85,45 +86,48 @@ class ModeValidation:
                 if all(elem in whitelist_robots for elem in constrained_robots):
                     continue
 
-                goal = active_task.goal.sample(mode)
+                if isinstance(active_task.goal, GoalSet) and len(active_task.goal.goals) > 1:
+                    candidate_goals = list(active_task.goal.goals)
+                else:
+                    candidate_goals = [active_task.goal.sample(mode)]
 
-                for robot in self.env.robots:
-                    if robot in constrained_robots:
-                        q = start_pos * 1
-                        end_idx = 0
-                        for r in constrained_robots:
-                            robot_indices = self.env.robot_idx[r]
-                            dim = self.env.robot_dims[r]
-                            indices = list(range(end_idx, end_idx + dim))
-                            if self.with_noise:
-                                q[robot_indices] = goal[indices] + np.random.normal(
-                                    loc=0.0, scale=0.03, size=goal[indices].shape
-                                )
-                            else:
-                                q[robot_indices] = goal[indices]
+                goal_ok = False
+                for goal in candidate_goals:
+                    all_robots_ok = True
+                    for robot in self.env.robots:
+                        if robot in constrained_robots:
+                            q = start_pos * 1
+                            end_idx = 0
+                            for r in constrained_robots:
+                                robot_indices = self.env.robot_idx[r]
+                                dim = self.env.robot_dims[r]
+                                indices = list(range(end_idx, end_idx + dim))
+                                if self.with_noise:
+                                    q[robot_indices] = goal[indices] + np.random.normal(
+                                        loc=0.0, scale=0.03, size=goal[indices].shape
+                                    )
+                                else:
+                                    q[robot_indices] = goal[indices]
 
-                            end_idx += dim
-                        # checks if the mode has a possible goal configuration
-                        # if not self.env.is_collision_free_for_robot(robot, q, mode, self.env.collision_tolerance, set_mode):
-                        # assert(self.env.is_collision_free_np(q, mode, self.env.collision_tolerance, set_mode) == self.env.is_collision_free_for_robot(robot, q, mode, self.env.collision_tolerance, set_mode)),(
-                        #     "ghjkl"
-                        # )
-                        if not self.env.is_collision_free_for_robot(
-                            robot, q, mode, collision_tolerance=None, set_mode=set_mode
-                        ):
-                            # Reject this scene, not every grasp/placement with
-                            # the same symbolic successor IDs.
-                            self.blacklist_modes.add(mode)
-                            # when one task in mode cannot be reached -> it can never be reached later having this mode sequence (remove mode completely)
-                            # print("AAA")
-                            # self.env.show()
-                            is_in_collision = True
-                            break
-                        # self.env.show()
+                                end_idx += dim
+                            if not self.env.is_collision_free_for_robot(
+                                robot, q, mode, collision_tolerance=None, set_mode=set_mode
+                            ):
+                                all_robots_ok = False
+                                set_mode = False
+                                break
+                            set_mode = False
+                    if all_robots_ok:
+                        goal_ok = True
+                        for robot in constrained_robots:
+                            whitelist_robots.add(robot)
+                        break
 
-                        whitelist_robots.add(robot)
-                        set_mode = False
-                if is_in_collision:
+                if not goal_ok:
+                    # Reject this scene, not every grasp/placement with
+                    # the same symbolic successor IDs.
+                    self.blacklist_modes.add(mode)
+                    is_in_collision = True
                     break
 
             if is_in_collision:

@@ -278,3 +278,47 @@ def test_velocity_scaled_time_cost_and_4yaw_cuarms():
         env.close()
 
 
+def test_mode_validation_goalset_checks_all_goals():
+    """ModeValidation must only blacklist a GoalSet mode when ALL goals collide."""
+    from multi_robot_multi_goal_planning.planners.mode_validation import ModeValidation
+    from multi_robot_multi_goal_planning.problems.core.configuration import NpConfiguration
+    from multi_robot_multi_goal_planning.problems.core.goals import GoalSet
+    from multi_robot_multi_goal_planning.problems.planning_env import Mode, Task
+
+    class _StubEnv:
+        robots = ["r0"]
+        robot_dims = {"r0": 2}
+        robot_idx = {"r0": [0, 1]}
+        start_pos = NpConfiguration.from_list([np.array([0.0, 0.0])])
+        start_mode = Mode([0], start_pos)
+        tasks = [
+            Task("t0", ["r0"], GoalSet([np.array([9.0, 9.0]), np.array([1.0, 0.0])])),
+            Task("t1", ["r0"], GoalSet([np.array([9.0, 9.0]), np.array([8.0, 8.0])])),
+        ]
+
+        def is_terminal_mode(self, mode):
+            return False
+
+        def get_valid_next_task_combinations(self, mode):
+            return [[mode.task_ids[0]]]
+
+        def get_active_task(self, mode, next_ids):
+            return self.tasks[next_ids[0]]
+
+        def is_collision_free_for_robot(self, robot, q, mode, collision_tolerance=None, set_mode=True):
+            # Only goals with x < 5.0 are collision-free
+            return bool(q[0] < 5.0)
+
+    env = _StubEnv()
+    mv = ModeValidation(env, apply=True)
+    m_mixed = Mode([0], env.start_pos)
+    m_all_bad = Mode([1], env.start_pos)
+    # m_mixed has colliding goal [9, 9] first and valid goal [1, 0] second -> must be valid!
+    assert mv.get_valid_modes(env.start_mode, [m_mixed]) == [m_mixed]
+    assert m_mixed not in mv.blacklist_modes
+    # m_all_bad has ALL goals colliding -> must be blacklisted!
+    assert mv.get_valid_modes(env.start_mode, [m_all_bad]) == []
+    assert m_all_bad in mv.blacklist_modes
+
+
+

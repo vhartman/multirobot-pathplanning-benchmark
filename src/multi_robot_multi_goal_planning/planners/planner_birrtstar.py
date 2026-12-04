@@ -112,20 +112,23 @@ class BidirectionalRRTstar(BaseRRTstar):
             self._mode_entry_q[new_mode] = self.env.get_start_pos() if q is None else q
             self.add_tree(new_mode, tree_instance)
 
-            # Initialize transition nodes. On nonlinear modes, seed up to 5
-            # reachable/wall-certified roots up front (entry_q + diverse
-            # same-component perturbations) and top up remaining slots lazily
-            # from explored forward-tree states.
+            # Initialize transition nodes. Before an initial solution is found,
+            # seed a compact set proportional to the mode's outgoing transitions
+            # (or up to 5 on nonlinear modes) and top up remaining slots lazily
+            # as the forward tree grows, avoiding wasted upfront transition
+            # sampling on long-horizon mode chains while preserving PC + AO.
             is_nl = (
                 self.has_path_constraints
                 and self.constraint_provider.for_mode(new_mode).has_nonlinear
             )
-            init_seeds = (
-                min(self.config.transition_nodes, 5)
-                if is_nl
-                else self.config.transition_nodes
-            )
-            if is_nl and init_seeds < self.config.transition_nodes:
+            if is_nl:
+                init_seeds = min(self.config.transition_nodes, 5)
+            elif self.config.lazy_init_transition_seeds and not self.operation.init_sol:
+                n_next = len(self.env.get_valid_next_task_combinations(new_mode))
+                init_seeds = min(self.config.transition_nodes, max(2, n_next + 1))
+            else:
+                init_seeds = self.config.transition_nodes
+            if init_seeds < self.config.transition_nodes:
                 self._nl_next_seed_size[new_mode] = 20
             for _ in range(init_seeds):
                 node = self._add_transition_seed(new_mode)

@@ -51,16 +51,23 @@ class JointSpaceLength(MotionCost):
             if not tup or any(not np.isfinite(x) or x <= 0.0 for x in tup):
                 raise ValueError("joint_scales must be nonempty finite positive numbers")
             object.__setattr__(self, "joint_scales", tup)
+        object.__setattr__(self, "_scale_cache", {})
 
     def scale_vector(self, dim: int) -> Optional[np.ndarray]:
         if self.joint_scales is None:
             return None
+        cached = self._scale_cache.get(dim)
+        if cached is not None:
+            return cached
         s = np.asarray(self.joint_scales, dtype=np.float64)
         if len(s) == dim:
-            return s
-        if dim % len(s) == 0:
-            return np.tile(s, dim // len(s))
-        raise ValueError(f"joint_scales length {len(s)} incompatible with dim {dim}")
+            vec = np.ascontiguousarray(s)
+        elif dim % len(s) == 0:
+            vec = np.ascontiguousarray(np.tile(s, dim // len(s)))
+        else:
+            raise ValueError(f"joint_scales length {len(s)} incompatible with dim {dim}")
+        self._scale_cache[dim] = vec
+        return vec
 
     @property
     def joint_norm_geometry(self):

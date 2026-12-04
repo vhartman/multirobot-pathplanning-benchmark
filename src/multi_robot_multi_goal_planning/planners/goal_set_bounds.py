@@ -156,6 +156,8 @@ class GoalSetBounds:
         self.orig_bound: float = float("nan")
         self.best_bound: float = float("nan")
         self.task_weights: Dict[int, NDArray] = {}
+        self._task_cdfs: Dict[int, NDArray] = {}
+        self._cond_cache: Dict[Tuple[int, int], Tuple[NDArray, NDArray]] = {}
         self.marginal_penalties: Dict[int, NDArray] = {}
         self.cpb_penalties: Dict[int, NDArray] = {}
         self.arm_penalties: Dict[int, NDArray] = {}
@@ -579,16 +581,17 @@ class GoalSetBounds:
             return None
         return self.task_weights.get(tid)
 
-    def weights_for_task_conditioned(self, task, entry_q: NDArray) -> Optional[NDArray]:
-        """Strictly-positive weights conditioned on the actual reached mode entry state ``entry_q``.
-
-        Combines exact remaining lower bound ``d(entry_q_r, g_j) + bwd_dp[k][j]`` with the
-        global CPB marginal penalty so initial seeding adapts cleanly if an earlier task
-        deviated from ``best_assignment`` (e.g., due to obstacles).
-        """
+    def _weights_and_cdf_conditioned(
+        self, task, entry_q: NDArray, mode_id: Optional[int] = None
+    ) -> Optional[Tuple[NDArray, NDArray]]:
         tid = self._task_id_by_obj.get(id(task))
         if tid is None or tid not in self._goal_counts or self._goal_counts[tid] <= 1:
             return None
+        cache_key = (mode_id, tid) if mode_id is not None else None
+        if cache_key is not None:
+            cached = self._cond_cache.get(cache_key)
+            if cached is not None:
+                return cached
         n_g = self._goal_counts[tid]
         # Compute remaining lower bound from actual entry_q for task's robots
         rem_sum = np.zeros(n_g, dtype=np.float64)
@@ -614,17 +617,45 @@ class GoalSetBounds:
             np.maximum(rem_max, lr, out=rem_max)
             has_bwd = True
         if not has_bwd:
-            return self.task_weights.get(tid)
-
-        rem = (rem_max + self.sum_weight * rem_sum) if self.is_max else rem_sum
-        cond_pen = rem - float(np.min(rem))
-        cpb_pen = self.cpb_penalties.get(tid)
-        if cpb_pen is not None and len(cpb_pen) == n_g:
-            pen = cpb_pen + max(self.arm_weight, 0.25) * cond_pen
+            w = self.task_weights.get(tid)
+            if w is None:
+                return None
+            cdf = self._task_cdfs.get(tid)
+            if cdf is None:
+                cdf = np.cumsum(w)
+                cdf[-1] = 1.0
+                self._task_cdfs[tid] = cdf
+            res = (w, cdf)
         else:
-            pen = cond_pen
-        scale = self.temp * max(self.best_bound if np.isfinite(self.best_bound) else 10.0, 1e-9)
-        return self._softmax_with_floor(pen, scale)
+            rem = (rem_max + self.sum_weight * rem_sum) if self.is_max else rem_sum
+            cond_pen = rem - float(np.min(rem))
+            cpb_pen = self.cpb_penalties.get(tid)
+            if cpb_pen is not None and len(cpb_pen) == n_g:
+                pen = cpb_pen + max(self.arm_weight, 0.25) * cond_pen
+            else:
+                pen = cond_pen
+            scale = self.temp * max(self.best_bound if np.isfinite(self.best_bound) else 10.0, 1e-9)
+            w = self._softmax_with_floor(pen, scale)
+            cdf = np.cumsum(w)
+            cdf[-1] = 1.0
+            res = (w, cdf)
+        if cache_key is not None:
+            if len(self._cond_cache) >= 8192:
+                self._cond_cache.clear()
+            self._cond_cache[cache_key] = res
+        return res
+
+    def weights_for_task_conditioned(
+        self, task, entry_q: NDArray, mode_id: Optional[int] = None
+    ) -> Optional[NDArray]:
+        """Strictly-positive weights conditioned on the actual reached mode entry state ``entry_q``.
+
+        Combines exact remaining lower bound ``d(entry_q_r, g_j) + bwd_dp[k][j]`` with the
+        global CPB marginal penalty so initial seeding adapts cleanly if an earlier task
+        deviated from ``best_assignment`` (e.g., due to obstacles).
+        """
+        wc = self._weights_and_cdf_conditioned(task, entry_q, mode_id=mode_id)
+        return wc[0] if wc is not None else None
 
     def preferred_goal_index(self, task) -> Optional[int]:
         tid = self._task_id_by_obj.get(id(task))
@@ -634,13 +665,29 @@ class GoalSetBounds:
 
     def sample_goal(self, task, mode, entry_q: Optional[NDArray] = None) -> NDArray:
         """Draw a goal for ``task``, using strictly-positive prior weights when available."""
-        w = (
-            self.weights_for_task_conditioned(task, entry_q)
-            if entry_q is not None
-            else self.weights_for_task(task)
-        )
-        if w is not None and isinstance(task.goal, GoalSet) and len(task.goal.goals) == len(w):
-            j = int(np.random.choice(len(w), p=w))
+        if not isinstance(task.goal, GoalSet) or len(task.goal.goals) <= 1:
+            return task.goal.sample(mode)
+        cdf = None
+        if entry_q is not None:
+            wc = self._weights_and_cdf_conditioned(
+                task, entry_q, mode_id=getattr(mode, "id", None)
+            )
+            if wc is not None:
+                cdf = wc[1]
+        else:
+            tid = self._task_id_by_obj.get(id(task))
+            if tid is not None:
+                cdf = self._task_cdfs.get(tid)
+                if cdf is None:
+                    w = self.task_weights.get(tid)
+                    if w is not None:
+                        cdf = np.cumsum(w)
+                        cdf[-1] = 1.0
+                        self._task_cdfs[tid] = cdf
+        if cdf is not None and len(cdf) == len(task.goal.goals):
+            j = int(np.searchsorted(cdf, float(np.random.random())))
+            if j >= len(cdf):
+                j = len(cdf) - 1
             return np.asarray(task.goal.goals[j], dtype=np.float64)
         return task.goal.sample(mode)
 
