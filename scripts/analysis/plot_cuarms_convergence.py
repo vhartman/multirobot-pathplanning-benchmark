@@ -218,6 +218,7 @@ def plot_readme_makespan(
     entries: list[dict],
     out_dir: Path,
     *,
+    base_label: str = "BiRRT* + CoMotion (single-IK",
     overlay_entries: list[dict] | None = None,
     overlay_label: str = "Step 4 multi-IK",
     present_only: bool = False,
@@ -336,11 +337,10 @@ def plot_readme_makespan(
 
     handles = []
     for lift in lifts:
-        lbl = (
-            "BiRRT* + CoMotion (single-IK, lift=0)"
-            if lift == 0.0
-            else f"BiRRT* + CoMotion (single-IK, lift={lift:.2f} m)"
-        )
+        if base_label.endswith("(") or "(" in base_label and not base_label.endswith(")"):
+            lbl = f"{base_label}, lift=0)" if lift == 0.0 else f"{base_label}, lift={lift:.2f} m)"
+        else:
+            lbl = f"{base_label} (lift=0)" if lift == 0.0 else f"{base_label} (lift={lift:.2f} m)"
         handles.append(Line2D([0], [0], color=lift_colors[lift], lw=2.2, label=lbl))
     for lift in ov_lifts:
         lbl = (
@@ -450,6 +450,7 @@ def plot_all_cost(
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--convergence", type=Path, required=True)
+    parser.add_argument("--base-label", type=str, default="BiRRT* + CoMotion (single-IK")
     parser.add_argument("--overlay", type=Path, default=None, help="Optional second convergence JSON to overlay on README makespan panels.")
     parser.add_argument("--overlay-label", type=str, default="Step 4 multi-IK")
     parser.add_argument("--present-only", action="store_true", help="Only plot README panels present in the dataset (or overlay).")
@@ -469,6 +470,7 @@ def main() -> None:
     plot_readme_makespan(
         entries,
         out_dir,
+        base_label=args.base_label,
         overlay_entries=overlay_entries,
         overlay_label=args.overlay_label,
         present_only=args.present_only,

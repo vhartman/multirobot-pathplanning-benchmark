@@ -661,6 +661,7 @@ class BaseRRTConfig:
     defer_rewiring: bool = True  # skip parent search and rewiring until first solution
     prune_rewiring: bool = True  # admissible c_best + h(q, mode) branch-and-bound pruning in find_parent/rewire
     anchor_transition_seeds: str = "auto"  # "auto" (constrained problems) | "always" | "never"
+    balance_dag_branching: bool = True  # bias multi-arm DAG next_ids toward largest remaining work (with uniform floor -> PC + AO)
     goal_set_prior: str = "none"  # "none" | "cpb_soft" | "dp_soft": strictly-positive lower-bound sampling prior
     goal_set_prior_temp: float = 0.005  # softmax temperature relative to best lower bound
     goal_set_prior_min_uniform: float = 0.05  # uniform mixture floor (> 0) preserving PC and AO
@@ -776,6 +777,7 @@ class BaseRRTstar(BasePlanner):
         )
         if self.goal_set_focus is not None and not self.goal_set_focus.enabled():
             self.goal_set_focus = None
+        self._robot_rem_work: Dict[Tuple[int, int], float] = self._build_robot_rem_work()
         self.informed = InformedSampling(
             self.env, locally_informed_sampling=self.config.locally_informed_sampling,
             proposal=config.informed_proposal,
@@ -1387,8 +1389,82 @@ class BaseRRTstar(BasePlanner):
         # else:
         #     return goal[self.env.robot_idx[r]]
 
+    def _build_robot_rem_work(self) -> Dict[Tuple[int, int], float]:
+        """Per-(robot_idx, task_id) remaining work estimate for balanced DAG branching."""
+        rem: Dict[Tuple[int, int], float] = {}
+        gsb = self.goal_set_bounds
+        if gsb is not None and getattr(gsb, "robot_bwd_dp", None):
+            for r_idx, bwd_map in enumerate(gsb.robot_bwd_dp):
+                for tid, (_, tails) in bwd_map.items():
+                    if len(tails):
+                        rem[(r_idx, tid)] = float(np.min(tails)) + 1.0
+        # Fallback for robots/envs without GoalSetBounds DP: remaining task count in DAG
+        graph = getattr(self.env, "graph", None)
+        tasks = getattr(self.env, "tasks", None)
+        if graph is not None and tasks and hasattr(graph, "dependencies"):
+            name_to_id = {t.name: k for k, t in enumerate(tasks)}
+            succs: Dict[int, List[int]] = {}
+            for name, pnames in graph.dependencies.items():
+                if name not in name_to_id:
+                    continue
+                k = name_to_id[name]
+                for pn in pnames:
+                    if pn in name_to_id:
+                        succs.setdefault(name_to_id[pn], []).append(k)
+            for r_idx, robot in enumerate(self.env.robots):
+                if any(k_r == r_idx for (k_r, _) in rem):
+                    continue
+                r_tasks = [k for k, t in enumerate(tasks) if robot in t.robots]
+                r_set = set(r_tasks)
+                # Count reachable tasks for robot r_idx from each task tid
+                for tid in r_tasks:
+                    seen = {tid}
+                    stack = [tid]
+                    cnt = 0
+                    while stack:
+                        cur = stack.pop()
+                        for nxt in succs.get(cur, ()):
+                            if nxt not in seen:
+                                seen.add(nxt)
+                                stack.append(nxt)
+                                if nxt in r_set:
+                                    cnt += 1
+                    rem[(r_idx, tid)] = float(cnt) + 1.0
+        return rem
+
+    def _select_valid_next_ids(self, mode: Mode) -> List[int] | None:
+        """Select a valid outgoing task-ID combination for ``mode``.
+
+        On multi-arm DAG modes with multiple valid transitions, biases toward advancing
+        the robot with the largest remaining lower-bound work while preserving a strictly
+        positive uniform floor (>= 0.15) over all valid combinations (PC + AO).
+        """
+        combos = self.mode_validation.get_valid_next_ids_list(mode)
+        if not combos:
+            return None
+        if len(combos) == 1 or not self.config.balance_dag_branching or not self._robot_rem_work:
+            return random.choice(combos)
+        p_bal = 0.85 if not self.operation.init_sol else 0.50
+        if random.random() >= p_bal:
+            return random.choice(combos)
+        best_score = -1.0
+        best_combos: List[List[int]] = []
+        for next_ids in combos:
+            score = 0.0
+            for r_idx, (a_id, b_id) in enumerate(zip(mode.task_ids, next_ids)):
+                if a_id != b_id:
+                    w = self._robot_rem_work.get((r_idx, a_id), 0.0)
+                    if w > score:
+                        score = w
+            if score > best_score + 1e-9:
+                best_score = score
+                best_combos = [next_ids]
+            elif abs(score - best_score) <= 1e-9:
+                best_combos.append(next_ids)
+        return random.choice(best_combos) if best_combos else random.choice(combos)
+
     def _get_active_task_for_sampling(self, mode: Mode):
-        next_ids = self.mode_validation.get_valid_next_ids(mode)
+        next_ids = self._select_valid_next_ids(mode)
         return self.env.get_active_task(mode, next_ids)
 
     def _get_seed_for_mode(self, mode: Mode) -> Configuration:
@@ -1488,7 +1564,7 @@ class BaseRRTstar(BasePlanner):
 
                 return
 
-            next_ids = self.mode_validation.get_valid_next_ids(mode)
+            next_ids = self._select_valid_next_ids(mode)
             if not next_ids and not self.env.is_terminal_mode(mode):
                 return
 
@@ -1609,7 +1685,38 @@ class BaseRRTstar(BasePlanner):
                             q[i] = g_pinned[robot] if robot in g_pinned else anchor[i].copy()
                         mb = self.env.mode_sampling_bounds(mode)
                         if mb is not None:
-                            q = q.from_flat(np.clip(q.state(), mb[0], mb[1]))
+                            q_flat = np.clip(q.state(), mb[0], mb[1])
+                            entry_q_m = self._mode_entry_q.get(mode)
+                            if entry_q_m is not None:
+                                # Advance any pinned non-active robot's free progress/clock
+                                # coordinate by the active move's lower-bound duration (free
+                                # parallel dwell progress under max-reduction time cost).
+                                entry_flat = entry_q_m.state()
+                                q_act = entry_flat.copy()
+                                for r_name, g_vals in g_pinned.items():
+                                    q_act[self.env.robot_idx[r_name]] = g_vals
+                                t_act = float(
+                                    self.env.batch_config_cost(
+                                        [entry_q_m], [q.from_flat(q_act)]
+                                    )[0]
+                                )
+                                if t_act > 1e-9:
+                                    for r_i, r_name in enumerate(self.env.robots):
+                                        if r_name in g_pinned:
+                                            continue
+                                        r_idx_arr = self.env.robot_idx[r_name]
+                                        if len(r_idx_arr) < 2:
+                                            continue
+                                        c_idx = int(r_idx_arr[-1])
+                                        lo_c = float(mb[0][c_idx])
+                                        hi_c = float(mb[1][c_idx])
+                                        if hi_c > lo_c + 1e-12 and np.all(
+                                            mb[0][r_idx_arr[:-1]] == mb[1][r_idx_arr[:-1]]
+                                        ):
+                                            q_flat[c_idx] = min(
+                                                hi_c, max(lo_c, float(entry_flat[c_idx]) + t_act)
+                                            )
+                            q = q.from_flat(q_flat)
                         q = self._project_transition_seed(q, mode, g_pinned, constraints, next_ids=next_ids)
                         if (q is not None and self._collision_free(q, mode)
                                 and self._incoming_transition_valid(q, mode, next_ids)):
@@ -2306,10 +2413,16 @@ class BaseRRTstar(BasePlanner):
         The edge from n_nearest must already be valid. An optional cost bound
         restricts the search to strictly improving connections.
         """
-        idx = np.where(node_indices == n_nearest.id)[0][0]
         c_new_tensor = n_near_costs + batch_cost
-        connection = (n_nearest, batch_cost[idx])
-        c_min = c_new_tensor[idx]
+        matches = np.where(node_indices == n_nearest.id)[0]
+        if len(matches) > 0:
+            idx = matches[0]
+            edge_nearest = batch_cost[idx]
+            c_min = c_new_tensor[idx]
+        else:
+            edge_nearest = self.env.cost.edge_cost(n_new.state.q, n_nearest.state.q)
+            c_min = n_nearest.cost + edge_nearest
+        connection = (n_nearest, edge_nearest)
         if cost_bound is not None:
             if c_min >= cost_bound:
                 connection = None

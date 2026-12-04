@@ -138,25 +138,13 @@ class ModeValidation:
 
         return valid_modes
 
-    def get_valid_next_ids(self, mode: Mode) -> List[int] | None:
-        """
-        Retrieves valid combination of next task IDs for given mode.
-
-        Args:
-            mode (Mode): Current operational mode for which to retrieve valid next task ID combinations.
-
-        Returns:
-            Optional[List[int]]: Randomly selected valid combination of all next task ID combinations if available
-        """
-
+    def get_valid_next_ids_list(self, mode: Mode) -> List[List[int]]:
+        """Return all currently valid next task-ID combinations for ``mode``."""
         possible_next_task_combinations = self.env.get_valid_next_task_combinations(
             mode
         )
         if not self.apply:
-            if not possible_next_task_combinations:
-                return None
-
-            return random.choice(possible_next_task_combinations)
+            return list(possible_next_task_combinations)
 
         invalid_next_modes = self.invalid_next_ids.get(mode, set())
         possible_next_task_combinations = [
@@ -167,8 +155,23 @@ class ModeValidation:
         if not possible_next_task_combinations:
             if not self.env.is_terminal_mode(mode):
                 self.propagate_invalid(mode)
-            return None
+            return []
 
+        return possible_next_task_combinations
+
+    def get_valid_next_ids(self, mode: Mode) -> List[int] | None:
+        """
+        Retrieves valid combination of next task IDs for given mode.
+
+        Args:
+            mode (Mode): Current operational mode for which to retrieve valid next task ID combinations.
+
+        Returns:
+            Optional[List[int]]: Randomly selected valid combination of all next task ID combinations if available
+        """
+        possible_next_task_combinations = self.get_valid_next_ids_list(mode)
+        if not possible_next_task_combinations:
+            return None
         return random.choice(possible_next_task_combinations)
 
     def add_invalid_mode(self, mode: Mode) -> None:
