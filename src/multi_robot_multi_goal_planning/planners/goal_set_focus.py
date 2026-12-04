@@ -506,6 +506,9 @@ class GoalSetFocusController:
             self.env.limits[0, idx],
             self.env.limits[1, idx],
         )
+        mb = self.env.mode_sampling_bounds(st.mode)
+        if mb is not None:
+            q = np.clip(q, mb[0], mb[1])
         return State(st.q.from_flat(q), st.mode)
 
     def maybe_bridge_orphan_root(

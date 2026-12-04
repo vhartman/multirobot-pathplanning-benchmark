@@ -97,6 +97,20 @@ class BaseCollisionFreeSampler:
     def selected_sampler_name(self, mode: Mode | None = None) -> str:
         return self.config.sampler
 
+    def _mode_bounds(self, mode: Mode) -> tuple[NDArray, NDArray]:
+        mb = self.env.mode_sampling_bounds(mode)
+        if mb is not None:
+            return mb
+        limits = np.asarray(self.env.limits, dtype=np.float64)
+        return limits[0], limits[1]
+
+    def _sample_uniform_in_mode(self, mode: Mode) -> Configuration:
+        mb = self.env.mode_sampling_bounds(mode)
+        if mb is None:
+            return self.env.sample_config_uniform_in_limits()
+        lo, hi = mb
+        return self.env.get_start_pos().from_flat(lo + np.random.random(len(lo)) * (hi - lo))
+
     def _apply_pinned(self, q: Configuration, pinned: PinnedRobots) -> None:
         for robot, values in pinned.items():
             i = self.env.robots.index(robot)
@@ -112,10 +126,13 @@ class JointRejectionSampler(BaseCollisionFreeSampler):
         self._batch_buf: Dict[Mode, List[tuple[NDArray, int]]] = {}
         self._batch_sizes: Dict[Mode, int] = {}
 
-    def _draw_batch_rows(self, count: int, pinned: PinnedRobots) -> NDArray:
-        limits = np.asarray(self.env.limits, dtype=np.float64)
-        lo = limits[0]
-        span = limits[1] - lo
+    def _draw_batch_rows(self, count: int, pinned: PinnedRobots, mode: Mode | None = None) -> NDArray:
+        if mode is not None:
+            lo, hi = self._mode_bounds(mode)
+        else:
+            limits = np.asarray(self.env.limits, dtype=np.float64)
+            lo, hi = limits[0], limits[1]
+        span = hi - lo
         qs = lo + np.random.random((count, len(lo))) * span
         if pinned:
             for robot, values in pinned.items():
@@ -133,7 +150,7 @@ class JointRejectionSampler(BaseCollisionFreeSampler):
                     sampler_name="joint",
                 )
             batch_n = self._batch_sizes.get(mode, 32)
-            qs = self._draw_batch_rows(batch_n, pinned)
+            qs = self._draw_batch_rows(batch_n, pinned, mode=mode)
             valid = self.env.batch_is_collision_free(qs, mode)
             idx = np.flatnonzero(valid)
             n_free = len(idx)
@@ -160,7 +177,7 @@ class JointRejectionSampler(BaseCollisionFreeSampler):
             self._batch_sizes[mode] = min(256, batch_n * 2)
             return SamplingResult(None, collision_checks=batch_n, sampler_name="joint")
 
-        q = self.env.sample_config_uniform_in_limits()
+        q = self._sample_uniform_in_mode(mode)
         self._apply_pinned(q, pinned)
         if self.env.is_collision_free(q, mode):
             return SamplingResult(q, collision_checks=1, sampler_name="joint")
@@ -183,7 +200,7 @@ class JointRejectionSampler(BaseCollisionFreeSampler):
         while len(samples) < batch_size and attempts < max_attempts:
             n = min(chunk, max_attempts - attempts)
             attempts += n
-            qs = self._draw_batch_rows(n, pinned)
+            qs = self._draw_batch_rows(n, pinned, mode=mode)
             valid = self.env.batch_is_collision_free(qs, mode)
             for i in np.flatnonzero(valid):
                 samples.append(start_pos.from_flat(qs[i]))
@@ -194,7 +211,8 @@ class JointRejectionSampler(BaseCollisionFreeSampler):
 
 class PerRobotRejectionSampler(BaseCollisionFreeSampler):
     def _sample_result(self, mode: Mode, pinned: PinnedRobots) -> SamplingResult:
-        q = self.env.sample_config_uniform_in_limits()
+        lo, hi = self._mode_bounds(mode)
+        q = self._sample_uniform_in_mode(mode)
         self._apply_pinned(q, pinned)
         collision_checks = 0
 
@@ -202,12 +220,13 @@ class PerRobotRejectionSampler(BaseCollisionFreeSampler):
             if robot in pinned:
                 continue
 
-            lims = self.env.limits[:, self.env.robot_idx[robot]]
+            r_idx = self.env.robot_idx[robot]
+            r_lo, r_hi = lo[r_idx], hi[r_idx]
             for _ in range(self.config.max_per_robot_attempts):
                 collision_checks += 1
                 if self.env.is_collision_free_for_robot([robot], q.state(), mode):
                     break
-                q[i] = np.random.uniform(lims[0], lims[1])
+                q[i] = np.random.uniform(r_lo, r_hi)
             else:
                 return SamplingResult(
                     None, collision_checks=collision_checks, sampler_name="per_robot"
@@ -243,14 +262,13 @@ class GibbsSampler(BaseCollisionFreeSampler):
         self.seed_fn = seed_fn
 
     def _sample_result(self, mode: Mode, pinned: PinnedRobots) -> SamplingResult:
+        lo, hi = self._mode_bounds(mode)
         seed = (
             self.seed_fn(mode)
             if self.seed_fn is not None
             else self.env.get_start_pos()
         )
-        q = self.env.sample_config_uniform_in_limits()
-        for i in range(len(self.env.robots)):
-            q[i] = seed[i].copy()
+        q = self.env.get_start_pos().from_flat(np.clip(seed.state(), lo, hi))
         self._apply_pinned(q, pinned)
 
         collision_checks = 0
@@ -258,9 +276,10 @@ class GibbsSampler(BaseCollisionFreeSampler):
             for i, robot in enumerate(self.env.robots):
                 if robot in pinned:
                     continue
-                lims = self.env.limits[:, self.env.robot_idx[robot]]
+                r_idx = self.env.robot_idx[robot]
+                r_lo, r_hi = lo[r_idx], hi[r_idx]
                 for _ in range(self.config.max_per_robot_attempts):
-                    q[i] = np.random.uniform(lims[0], lims[1])
+                    q[i] = np.random.uniform(r_lo, r_hi)
                     collision_checks += 1
                     if self.env.is_collision_free(q, mode):
                         break

@@ -108,6 +108,25 @@ def compute_makespan_from_qs(
 
 
 def compute_path_makespan(path, env) -> tuple[float, float]:
+    from multi_robot_multi_goal_planning.problems.dwell import _ParallelDwellBase
+
+    if isinstance(env, _ParallelDwellBase):
+        vel = np.tile(PANDA_V_MAX, len(env.robots))
+        t_task = 0.0
+        t_full = 0.0
+        in_terminal = False
+        for a, b in zip(path, path[1:]):
+            if env.is_terminal_mode(a.mode):
+                in_terminal = True
+            qa = a.q.state()
+            qb = b.q.state()
+            dt_motion = float(np.max(np.abs(qb[env._phys_idx] - qa[env._phys_idx]) / vel))
+            dt_clock = float(np.max(np.abs(qb[env._clock_idx] - qa[env._clock_idx])))
+            dt = max(dt_motion, dt_clock)
+            t_full += dt
+            if not in_terminal:
+                t_task += dt
+        return t_task, t_full
     qs = [s.q.state() for s in path]
     flags = [env.is_terminal_mode(s.mode) for s in path]
     return compute_makespan_from_qs(qs, flags, len(env.robots))
@@ -245,6 +264,9 @@ def expand_jobs(
     ik_options: int | None = None,
     grasp_yaws: int | None = None,
     use_time_cost: bool = False,
+    use_dwell: bool = False,
+    gripper_dwell_s: float = 0.2,
+    weld_dwell_s: float = 0.5,
 ) -> list[dict]:
     jobs: list[dict] = []
     for lift in approach_lifts:
@@ -280,6 +302,9 @@ def expand_jobs(
                         backend=backend,
                         planner_cfg=planner_cfg,
                         use_time_cost=bool(use_time_cost),
+                        use_dwell=bool(use_dwell),
+                        gripper_dwell_s=float(gripper_dwell_s),
+                        weld_dwell_s=float(weld_dwell_s),
                         save_slug=save_slug,
                         paths_dir=str(paths_dir),
                     )
@@ -409,13 +434,26 @@ def run_one_job(job: dict) -> tuple[dict, dict]:
     from multi_robot_multi_goal_planning.problems.comotion.from_mujoco import (
         to_comotion_from_mujoco,
     )
+    from multi_robot_multi_goal_planning.problems.dwell import (
+        _ParallelDwellBase,
+        cuarms_dwell_map,
+        verify_parallel_dwell_path,
+        with_parallel_dwell,
+    )
 
     t0 = time.perf_counter()
     env_mj = get_env_by_name(job["env_name"], **job["env_kwargs"])
     if job.get("use_time_cost", False):
         _apply_time_cost(env_mj)
-    n_tasks = len(env_mj.tasks)
     env_plan = to_comotion_from_mujoco(env_mj) if job["backend"] == "comotion" else env_mj
+    if job.get("use_dwell", False):
+        dmap = cuarms_dwell_map(
+            env_plan,
+            gripper_s=float(job.get("gripper_dwell_s", 0.2)),
+            weld_s=float(job.get("weld_dwell_s", 0.5)),
+        )
+        env_plan = with_parallel_dwell(env_plan, dmap)
+    n_tasks = len(env_plan.tasks)
     build_s = time.perf_counter() - t0
 
     seed = job["planner_seed"]
@@ -447,8 +485,13 @@ def run_one_job(job: dict) -> tuple[dict, dict]:
     trace_mk_task: list[float] = []
 
     if solved:
-        valid_plan = bool(env_plan.is_valid_plan(path))
-        valid_mj = valid_plan if job["backend"] == "mujoco" else _validate_in_mujoco(env_mj, path)
+        if isinstance(env_plan, _ParallelDwellBase):
+            ver = verify_parallel_dwell_path(path, env_plan, vel_limits_per_robot=PANDA_V_MAX)
+            valid_plan = bool(ver["valid"])
+            valid_mj = valid_plan
+        else:
+            valid_plan = bool(env_plan.is_valid_plan(path))
+            valid_mj = valid_plan if job["backend"] == "mujoco" else _validate_in_mujoco(env_mj, path)
         raw_times = info.get("times") or []
         raw_costs = info.get("costs") or []
         raw_paths = info.get("paths") or []
@@ -656,6 +699,13 @@ def main() -> None:
         help="Use velocity-scaled time-optimal JointSpaceLength(metric='max', joint_scales=1/v_max) (default: True for step4, False for baseline).",
     )
     parser.add_argument(
+        "--dwell",
+        action="store_true",
+        help="Enable exact native parallel dwell clocks (cuArms defaults: 0.2 s pick/place, 0.5 s weld).",
+    )
+    parser.add_argument("--gripper-dwell", type=float, default=0.2, help="Gripper dwell duration in seconds when --dwell is set.")
+    parser.add_argument("--weld-dwell", type=float, default=0.5, help="Weld dwell duration in seconds when --dwell is set.")
+    parser.add_argument(
         "--cuarms-data",
         type=str,
         default=os.environ.get("MRMG_CUARMS_DATA"),
@@ -748,6 +798,9 @@ def main() -> None:
         ik_options=ik_options,
         grasp_yaws=grasp_yaws,
         use_time_cost=use_time_cost,
+        use_dwell=bool(args.dwell),
+        gripper_dwell_s=float(args.gripper_dwell),
+        weld_dwell_s=float(args.weld_dwell),
     )
 
     rows: list[dict] = []

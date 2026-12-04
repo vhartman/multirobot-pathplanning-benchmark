@@ -1798,6 +1798,15 @@ class BaseProblem(ABC):
     def sample_config_uniform_in_limits(self) -> Configuration:
         return next(self._uniform_sampler)
 
+    def mode_sampling_bounds(self, mode: Mode) -> Optional[Tuple[NDArray, NDArray]]:
+        """Optional per-mode (lo, hi) coordinate bounds overriding env.limits.
+
+        Coordinates with lo[j] == hi[j] are pinned to that constant value throughout
+        ``mode`` (e.g., holding a dwelling robot stationary while advancing its
+        parallel dwell clock). Returns ``None`` to use global ``self.limits``.
+        """
+        return None
+
     # Collision checking and environment related methods
     _constraint_backend: Any = "numba"
 

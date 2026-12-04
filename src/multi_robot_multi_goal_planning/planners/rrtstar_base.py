@@ -1607,6 +1607,9 @@ class BaseRRTstar(BasePlanner):
                         q = self.env.sample_config_uniform_in_limits()
                         for i, robot in enumerate(self.env.robots):
                             q[i] = g_pinned[robot] if robot in g_pinned else anchor[i].copy()
+                        mb = self.env.mode_sampling_bounds(mode)
+                        if mb is not None:
+                            q = q.from_flat(np.clip(q.state(), mb[0], mb[1]))
                         q = self._project_transition_seed(q, mode, g_pinned, constraints, next_ids=next_ids)
                         if (q is not None and self._collision_free(q, mode)
                                 and self._incoming_transition_valid(q, mode, next_ids)):
@@ -1831,8 +1834,13 @@ class BaseRRTstar(BasePlanner):
             buf = buf_map.get(mode)
             if buf:
                 return self.env.start_pos.from_flat(buf.pop())
-            lo = self._uniform_lo
-            span = self._uniform_span
+            mb = self.env.mode_sampling_bounds(mode)
+            if mb is not None:
+                lo = mb[0]
+                span = mb[1] - lo
+            else:
+                lo = self._uniform_lo
+                span = self._uniform_span
             dim = self._uniform_dim
             batch_n = self._uniform_batch_size.get(mode, 1)
             while True:
@@ -1891,8 +1899,13 @@ class BaseRRTstar(BasePlanner):
                 batch_n = min(256, batch_n * 2)
                 self._uniform_batch_size[mode] = batch_n
 
+        mb = self.env.mode_sampling_bounds(mode)
         while True:
-            q = self.env.sample_config_uniform_in_limits()
+            if mb is not None:
+                lo, hi = mb
+                q = self.env.start_pos.from_flat(lo + np.random.random(len(lo)) * (hi - lo))
+            else:
+                q = self.env.sample_config_uniform_in_limits()
             self._c_free_n_total += 1
             if self.env.is_collision_free(q, mode):
                 self._c_free_n_free += 1

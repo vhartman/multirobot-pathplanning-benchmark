@@ -980,6 +980,9 @@ class InformedSampling:
                     )
                 else:
                     rows = self._draw_candidates(proposal, count)
+                mb = self.env.mode_sampling_bounds(mode)
+                if mb is not None and len(rows) > 0:
+                    rows = np.clip(rows, mb[0], mb[1])
                 if needs_project:
                     for row in rows:
                         if should_stop is not None and should_stop():
@@ -1206,6 +1209,9 @@ class InformedSampling:
                     )
                 else:
                     rows = self._draw_candidates(proposal, count)
+                mb = self.env.mode_sampling_bounds(mode)
+                if mb is not None and len(rows) > 0:
+                    rows = np.clip(rows, mb[0], mb[1])
                 rows[:, indices] = goal
                 if project_transition is not None:
                     for row in rows:
