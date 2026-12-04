@@ -47,6 +47,7 @@ PANDA_V_MAX = np.array([2.175, 2.175, 2.175, 2.175, 2.61, 2.61, 2.61], dtype=flo
 
 # Step-4 multi-IK + 4-yaw GoalSet + velocity-scaled time-cost planner overrides
 STEP4_PLANNER_OVERRIDES = {
+    "anchor_transition_seeds": "always",
     "goal_set_prior": "cpb_soft",
     "goal_set_prior_temp": 0.005,
     "goal_set_prior_min_uniform": 0.05,

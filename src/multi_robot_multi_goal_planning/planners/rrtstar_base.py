@@ -1627,10 +1627,8 @@ class BaseRRTstar(BasePlanner):
             anchor_queue = self._mode_anchor_queue.get(mode)
             if anchor_queue:
                 separate_anchors = use_entry_anchor and self.config.transition_nodes >= 3
-                anchors_to_try = [anchor_queue.pop(0)] if separate_anchors else list(anchor_queue)
-                if not separate_anchors:
-                    anchor_queue.clear()
-                for anchor in anchors_to_try:
+                while anchor_queue:
+                    anchor = anchor_queue.pop(0)
                     if (
                         self.goal_set_bounds is not None
                         and self.config.goal_set_prior != "none"
@@ -1720,6 +1718,8 @@ class BaseRRTstar(BasePlanner):
                         q = self._project_transition_seed(q, mode, g_pinned, constraints, next_ids=next_ids)
                         if (q is not None and self._collision_free(q, mode)
                                 and self._incoming_transition_valid(q, mode, next_ids)):
+                            if not separate_anchors:
+                                anchor_queue.clear()
                             return q
 
             # On nonlinear modes, generate diverse transition roots certified
