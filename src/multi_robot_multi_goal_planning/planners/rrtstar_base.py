@@ -1555,6 +1555,30 @@ class BaseRRTstar(BasePlanner):
                     anchor_queue.clear()
                 for anchor in anchors_to_try:
                     if (
+                        self.goal_set_bounds is not None
+                        and self.config.goal_set_prior != "none"
+                        and isinstance(task.goal, GoalSet)
+                        and len(task.goal.goals) > 1
+                    ):
+                        entry_arr = None
+                        if self.config.goal_set_entry_conditioned and not self.operation.init_sol:
+                            eq = self._mode_entry_q.get(mode)
+                            if eq is not None:
+                                entry_arr = eq.state()
+                        w = (
+                            self.goal_set_bounds.weights_for_task_conditioned(task, entry_arr)
+                            if entry_arr is not None
+                            else self.goal_set_bounds.weights_for_task(task)
+                        )
+                        if w is not None and len(w) == len(task.goal.goals):
+                            order = np.argsort(-w, kind="stable")
+                            ordered_goals = [
+                                np.asarray(task.goal.goals[int(idx_g)], dtype=float).reshape(-1)
+                                for idx_g in order
+                            ]
+                        else:
+                            ordered_goals = [goal]
+                    elif (
                         use_entry_anchor
                         and isinstance(task.goal, GoalSet)
                         and len(task.goal.goals) > 1

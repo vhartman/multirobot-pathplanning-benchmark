@@ -127,3 +127,116 @@ def test_conditional_goal_interleaving_and_dag_coupled_bounds():
     finally:
         env.close()
 
+
+def test_obstacle_misled_ik_switches_to_true_optimum():
+    """Verify BiRRT* escapes a misleading straight-line lower bound blocked by an obstacle wall."""
+    import random
+    from multi_robot_multi_goal_planning.problems.core.configuration import NpConfiguration
+    from multi_robot_multi_goal_planning.problems.core.goals import GoalSet, SingleGoal
+    from multi_robot_multi_goal_planning.problems.planning_env import (
+        AgentType,
+        BaseModeLogic,
+        BaseProblem,
+        ConstraintType,
+        DependencyType,
+        DynamicsType,
+        GoalType,
+        ManipulationType,
+        ProblemSpec,
+        SafePoseType,
+        SequenceMixin,
+        Task,
+    )
+
+    class _WallMisledEnv(SequenceMixin, BaseProblem):
+        def __init__(self):
+            self.robots = ["r0"]
+            self.robot_idx = {"r0": [0, 1]}
+            self.robot_dims = {"r0": 2}
+            self.limits = np.array([[-3.0, -3.0], [3.0, 3.0]], dtype=float)
+            self.start_pos = NpConfiguration.from_list([np.array([0.0, 0.0])])
+            self.collision_resolution = 0.05
+            self.collision_tolerance = 0.0
+            self.manipulating_env = False
+            self.constraints = []
+            # g0=(0, 1.5) has smaller straight-line bound (3.0) than g1=(0, -2.0) (4.0),
+            # but a wide wall at y in [0.6, 0.9], x in [-2.5, 2.5] forces a >9.5 detour to g0!
+            self.tasks = [
+                Task("visit", ["r0"], GoalSet([np.array([0.0, 1.5]), np.array([0.0, -2.0])])),
+                Task("home", ["r0"], SingleGoal(np.array([0.0, 0.0]))),
+            ]
+            self.sequence = [0, 1]
+            self.spec = ProblemSpec(
+                agent_type=AgentType.SINGLE_AGENT,
+                constraints=ConstraintType.UNCONSTRAINED,
+                manipulation=ManipulationType.STATIC,
+                dependency=DependencyType.FULLY_ORDERED,
+                dynamics=DynamicsType.GEOMETRIC,
+                goals=GoalType.MULTI_GOAL,
+                home_pose=SafePoseType.HAS_SAFE_HOME_POSE,
+            )
+            BaseProblem.__init__(self)
+            BaseModeLogic.__init__(self)
+
+        def is_collision_free_np(self, q, m, collision_tolerance=None, set_mode=True):
+            x, y = float(q[0]), float(q[1])
+            if -2.5 <= x <= 2.5 and 0.6 <= y <= 0.9:
+                return False
+            return True
+
+        def is_collision_free(self, q, m):
+            arr = q.state() if hasattr(q, "state") else np.asarray(q)
+            return self.is_collision_free_np(arr, m)
+
+        def is_edge_collision_free(self, q1, q2, m, resolution=None, tolerance=None, include_endpoints=False):
+            a = q1.state() if hasattr(q1, "state") else np.asarray(q1)
+            b = q2.state() if hasattr(q2, "state") else np.asarray(q2)
+            res = float(resolution or self.collision_resolution)
+            n = max(2, int(np.ceil(np.linalg.norm(b - a) / res)) + 1)
+            for s in np.linspace(0.0, 1.0, n):
+                if not self.is_collision_free_np(a + s * (b - a), m):
+                    return False
+            return True
+
+        def is_collision_free_for_robot(self, r, q, m=None, collision_tolerance=None, set_mode=True):
+            arr = q.state() if hasattr(q, "state") else np.asarray(q)
+            return self.is_collision_free_np(arr, m)
+
+        def get_scenegraph_info_for_mode(self, mode, is_start_mode=False):
+            return {}
+
+        def set_to_mode(self, mode):
+            pass
+
+        def show(self, blocking=True):
+            pass
+
+        def show_config(self, q, blocking=True):
+            pass
+
+    env = _WallMisledEnv()
+    gsb = GoalSetBounds.from_env(env, prior_mode="cpb_soft", temp=0.01, min_uniform=0.05)
+    assert gsb is not None
+    # Confirm the static straight-line lower bound IS misled into preferring g0!
+    assert gsb.best_assignment[0] == 0
+    assert gsb.best_bound < 3.2
+
+    random.seed(7)
+    np.random.seed(7)
+    cfg = BaseRRTConfig(
+        goal_set_prior="cpb_soft",
+        goal_set_prior_temp=0.01,
+        goal_set_prior_min_uniform=0.05,
+        goal_set_lb_pruning=True,
+        goal_set_focus_prob=0.25,
+        goal_set_orphan_bridge=True,
+        goal_set_bridge_polish=30,
+    )
+    planner = BidirectionalRRTstar(env, cfg)
+    path, info = planner.plan(RuntimeTerminationCondition(3.0), optimize=True)
+    assert path and env.done(path[-1].q, path[-1].mode)
+    # Planner must escape the misled g0 (~10+) and converge to the true optimum g1 (~4.04)
+    final_cost = float(info["costs"][-1])
+    assert final_cost < 4.5, f"Expected switch to g1 (~4.04), got {final_cost:.2f}"
+
+
