@@ -9,12 +9,14 @@ exact per-improvement convergence traces, and automatic resume.
 Example (on a multi-core server):
     git clone --depth 1 https://github.com/NVlabs/cuarms ~/cuarms
     python scripts/run_cuarms_benchmark.py \\
+        --preset step4 \\
         --cuarms-data ~/cuarms/applications \\
         --approach-lifts 0.0,0.12 \\
         --seeds 10 \\
         --workers 16 \\
         --budget-mode readme \\
-        --out-dir out/cuarms-server-$(date +%Y%m%d)
+        --save-paths \\
+        --out-dir out/cuarms-step4-$(date +%Y%m%d)
 """
 
 from __future__ import annotations
@@ -42,6 +44,19 @@ DEFAULT_PROTOCOL = REPO_ROOT / "benchmarks/paper/protocols/paper_fixed_sequence.
 
 # Franka Panda joint velocity limits (rad/s) matching cuArms / cuRobo franka.yml
 PANDA_V_MAX = np.array([2.175, 2.175, 2.175, 2.175, 2.61, 2.61, 2.61], dtype=float)
+
+# Step-4 multi-IK + 4-yaw GoalSet + velocity-scaled time-cost planner overrides
+STEP4_PLANNER_OVERRIDES = {
+    "goal_set_prior": "cpb_soft",
+    "goal_set_prior_temp": 0.005,
+    "goal_set_prior_min_uniform": 0.05,
+    "goal_set_prior_arm_weight": 0.25,
+    "goal_set_entry_conditioned": True,
+    "goal_set_lb_pruning": True,
+    "goal_set_focus_prob": 0.15,
+    "goal_set_orphan_bridge": True,
+    "goal_set_bridge_polish": 30,
+}
 
 # Reference figures from NVlabs/cuarms README (RTX PRO 6000 GPU)
 CUARMS_README_REF = {
@@ -226,6 +241,10 @@ def expand_jobs(
     planner_cfg: dict,
     save_paths: bool,
     paths_dir: Path,
+    *,
+    ik_options: int | None = None,
+    grasp_yaws: int | None = None,
+    use_time_cost: bool = False,
 ) -> list[dict]:
     jobs: list[dict] = []
     for lift in approach_lifts:
@@ -243,6 +262,10 @@ def expand_jobs(
                     kw[spec["seed_arg"]] = inst_seed
                 if spec["tabletop"] and eff_lift > 0.0:
                     kw["approach_lift"] = eff_lift
+                if ik_options is not None:
+                    kw["ik_options"] = int(ik_options)
+                if spec["tabletop"] and grasp_yaws is not None:
+                    kw["grasp_yaws"] = int(grasp_yaws)
                 lift_tag = "" if eff_lift == 0.0 else f"_lift{int(round(eff_lift * 100)):02d}"
                 save_slug = f"{spec['sublabel']}{lift_tag}" if (save_paths and seed == seeds[0]) else None
                 jobs.append(
@@ -256,6 +279,7 @@ def expand_jobs(
                         budget_s=float(spec["budget_s"]),
                         backend=backend,
                         planner_cfg=planner_cfg,
+                        use_time_cost=bool(use_time_cost),
                         save_slug=save_slug,
                         paths_dir=str(paths_dir),
                     )
@@ -309,7 +333,18 @@ def prebuild_instance_caches(jobs: list[dict], workers: int = 1) -> None:
     print(f"Instance cache ready in {time.perf_counter() - t0:.1f}s.", flush=True)
 
 
-def _worker_init() -> None:
+def _apply_time_cost(env) -> None:
+    from multi_robot_multi_goal_planning.problems.costs.joint_space import JointSpaceLength
+
+    env.cost = JointSpaceLength(
+        metric="max",
+        reduction="max",
+        sum_weight=0.01,
+        joint_scales=tuple(1.0 / PANDA_V_MAX),
+    )
+
+
+def _worker_init(use_time_cost: bool = False, planner_cfg: dict | None = None) -> None:
     os.environ["OMP_NUM_THREADS"] = "1"
     os.environ["OPENBLAS_NUM_THREADS"] = "1"
     os.environ["MKL_NUM_THREADS"] = "1"
@@ -327,12 +362,14 @@ def _worker_init() -> None:
         to_comotion_from_mujoco,
     )
 
-    cfg = load_planner_config(DEFAULT_PROTOCOL)
+    cfg = copy.deepcopy(planner_cfg) if planner_cfg is not None else load_planner_config(DEFAULT_PROTOCOL)
     w_mj = get_env_by_name("cuarms.pick_and_place", geometry="panda_spheres")
+    if use_time_cost:
+        _apply_time_cost(w_mj)
     w_cm = to_comotion_from_mujoco(w_mj)
     random.seed(0)
     np.random.seed(0)
-    BidirectionalRRTstar(w_cm, BaseRRTConfig(**copy.deepcopy(cfg))).plan(
+    BidirectionalRRTstar(w_cm, BaseRRTConfig(**cfg)).plan(
         ptc=RuntimeTerminationCondition(0.3), optimize=False
     )
     w_mj.close()
@@ -375,6 +412,8 @@ def run_one_job(job: dict) -> tuple[dict, dict]:
 
     t0 = time.perf_counter()
     env_mj = get_env_by_name(job["env_name"], **job["env_kwargs"])
+    if job.get("use_time_cost", False):
+        _apply_time_cost(env_mj)
     n_tasks = len(env_mj.tasks)
     env_plan = to_comotion_from_mujoco(env_mj) if job["backend"] == "comotion" else env_mj
     build_s = time.perf_counter() - t0
@@ -384,7 +423,9 @@ def run_one_job(job: dict) -> tuple[dict, dict]:
     np.random.seed(seed)
 
     cfg = BaseRRTConfig(**copy.deepcopy(job["planner_cfg"]))
+    t_init0 = time.perf_counter()
     planner = BidirectionalRRTstar(env_plan, cfg)
+    init_s = time.perf_counter() - t_init0
 
     t_plan0 = time.perf_counter()
     path, info = planner.plan(
@@ -460,6 +501,7 @@ def run_one_job(job: dict) -> tuple[dict, dict]:
         planner_seed=seed,
         budget_s=job["budget_s"],
         build_s=round(build_s, 3),
+        init_s=round(init_s, 4),
         plan_s=round(plan_s, 3),
         solved=solved,
         valid_plan=valid_plan,
@@ -477,6 +519,7 @@ def run_one_job(job: dict) -> tuple[dict, dict]:
         approach_lift=job["approach_lift"],
         planner_seed=seed,
         budget_s=job["budget_s"],
+        init_s=round(init_s, 4),
         solved=solved,
         times=trace_times,
         costs=trace_costs,
@@ -589,6 +632,30 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out-dir", type=Path, default=REPO_ROOT / "out/cuarms-benchmark")
     parser.add_argument(
+        "--preset",
+        choices=("baseline", "step4"),
+        default="baseline",
+        help="Benchmark preset: 'baseline' (single-IK L2) or 'step4' (4-yaw multi-IK GoalSets + velocity-scaled time cost + CPB prior/focus/bridging).",
+    )
+    parser.add_argument(
+        "--ik-options",
+        type=int,
+        default=None,
+        help="IK solutions per pose (default: 4 for step4, environment default for baseline).",
+    )
+    parser.add_argument(
+        "--grasp-yaws",
+        type=int,
+        default=None,
+        help="Symmetric cube grasp yaws for tabletop scenes (default: 4 for step4, 1 for baseline).",
+    )
+    parser.add_argument(
+        "--time-cost",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Use velocity-scaled time-optimal JointSpaceLength(metric='max', joint_scales=1/v_max) (default: True for step4, False for baseline).",
+    )
+    parser.add_argument(
         "--cuarms-data",
         type=str,
         default=os.environ.get("MRMG_CUARMS_DATA"),
@@ -609,6 +676,13 @@ def main() -> None:
     parser.add_argument("--protocol", type=Path, default=DEFAULT_PROTOCOL)
     parser.add_argument("--save-paths", action="store_true", help="Save first-seed .pkl paths for rendering.")
     parser.add_argument("--no-resume", action="store_true", help="Ignore any existing results.jsonl in out-dir.")
+    parser.add_argument("--no-plot", action="store_true", help="Skip generating convergence plots on completion.")
+    parser.add_argument(
+        "--overlay-baseline",
+        type=Path,
+        default=None,
+        help="Optional baseline convergence.json to overlay this run against in an extra comparison plot.",
+    )
     args = parser.parse_args()
 
     out_dir: Path = args.out_dir
@@ -624,14 +698,57 @@ def main() -> None:
         {g.strip() for g in args.groups.split(",") if g.strip()} if args.groups else None
     )
     planner_cfg = load_planner_config(args.protocol)
+    is_step4 = args.preset == "step4"
+    if is_step4:
+        planner_cfg = {**planner_cfg, **STEP4_PLANNER_OVERRIDES}
+    ik_options = args.ik_options if args.ik_options is not None else (4 if is_step4 else None)
+    grasp_yaws = args.grasp_yaws if args.grasp_yaws is not None else (4 if is_step4 else None)
+    use_time_cost = bool(args.time_cost) if args.time_cost is not None else is_step4
 
+    _atomic_write_text(
+        out_dir / "run_config.json",
+        json.dumps(
+            dict(
+                preset=args.preset,
+                ik_options=ik_options,
+                grasp_yaws=grasp_yaws,
+                use_time_cost=use_time_cost,
+                approach_lifts=lifts,
+                seeds=seeds,
+                backend=args.backend,
+                budget_mode=args.budget_mode,
+                budget_scale=args.budget_scale,
+                groups=sorted(groups_filter) if groups_filter else None,
+                workers=args.workers,
+                cuarms_data=args.cuarms_data,
+                planner_cfg=planner_cfg,
+            ),
+            indent=2,
+        ),
+    )
+
+    print(
+        f"Preset: {args.preset} | ik_options={ik_options} | grasp_yaws={grasp_yaws} | time_cost={use_time_cost}",
+        flush=True,
+    )
     if args.cuarms_data:
         print(f"Using external cuArms data: {args.cuarms_data}", flush=True)
     else:
         print("No --cuarms-data / $MRMG_CUARMS_DATA set: using procedural cuArms layouts.", flush=True)
 
     specs = build_scene_specs(args.cuarms_data, args.budget_mode, args.budget_scale, groups_filter)
-    jobs = expand_jobs(specs, seeds, lifts, args.backend, planner_cfg, args.save_paths, paths_dir)
+    jobs = expand_jobs(
+        specs,
+        seeds,
+        lifts,
+        args.backend,
+        planner_cfg,
+        args.save_paths,
+        paths_dir,
+        ik_options=ik_options,
+        grasp_yaws=grasp_yaws,
+        use_time_cost=use_time_cost,
+    )
 
     rows: list[dict] = []
     conv_by_key: dict[tuple[float, str, int], dict] = {}
@@ -696,7 +813,7 @@ def main() -> None:
         )
 
     if args.workers <= 1:
-        _worker_init()
+        _worker_init(use_time_cost, planner_cfg)
         for job in pending:
             try:
                 record(*run_one_job(job))
@@ -706,7 +823,10 @@ def main() -> None:
     else:
         ctx = get_context("spawn")
         with ProcessPoolExecutor(
-            max_workers=args.workers, mp_context=ctx, initializer=_worker_init
+            max_workers=args.workers,
+            mp_context=ctx,
+            initializer=_worker_init,
+            initargs=(use_time_cost, planner_cfg),
         ) as pool:
             fut_to_job = {pool.submit(run_one_job, job): job for job in pending}
             for fut in as_completed(fut_to_job):
@@ -716,6 +836,36 @@ def main() -> None:
                 except Exception as exc:
                     errors += 1
                     print(f"[ERROR] {job['sublabel']} lift={job['approach_lift']} s={job['planner_seed']}: {exc}", flush=True)
+
+    if not args.no_plot and conv_path.is_file():
+        import subprocess
+        import sys
+
+        plot_script = REPO_ROOT / "scripts/analysis/plot_cuarms_convergence.py"
+        fig_dir = out_dir / "figures"
+        subprocess.run(
+            [sys.executable, str(plot_script), "--convergence", str(conv_path), "--out-dir", str(fig_dir)],
+            check=False,
+        )
+        if args.overlay_baseline is not None and args.overlay_baseline.is_file():
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(plot_script),
+                    "--convergence",
+                    str(args.overlay_baseline),
+                    "--overlay",
+                    str(conv_path),
+                    "--overlay-label",
+                    f"BiRRT* ({args.preset})",
+                    "--makespan-name",
+                    f"cuarms-{args.preset}-vs-baseline",
+                    "--skip-cost",
+                    "--out-dir",
+                    str(fig_dir),
+                ],
+                check=False,
+            )
 
     print(
         f"\nCOMPLETE: {completed} runs ({errors} errors) in {(time.perf_counter() - t_all) / 60.0:.1f} min.\n"
