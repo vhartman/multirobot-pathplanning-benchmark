@@ -378,11 +378,15 @@ def make_welding_instance(assets, *, robots=8, target_count=40, episode=0,
             for col, t in enumerate(remaining):
                 for candidate in banks[r][t]:
                     q = np.asarray(candidate)
-                    # Prefer small travel and comfortable distance from joint limits.
-                    lo, hi = env.limits[:, env.robot_idx[env.robots[r]]]
-                    score = np.linalg.norm(q - current[r]) + 0.03 * np.sum(
-                        1 / (0.1 + np.minimum(q - lo, hi - q))
-                    )
+                    # Prefer small travel (matching cuArms Hungarian cost when cuarms_data is used;
+                    # keep the joint-limit margin tie-break for legacy frozen RoboBallet instances).
+                    if cuarms_rb is not None:
+                        score = float(np.linalg.norm(q - current[r]))
+                    else:
+                        lo, hi = env.limits[:, env.robot_idx[env.robots[r]]]
+                        score = np.linalg.norm(q - current[r]) + 0.03 * np.sum(
+                            1 / (0.1 + np.minimum(q - lo, hi - q))
+                        )
                     if score < costs[r, col]:
                         costs[r, col] = score
                         choices[r, col] = q

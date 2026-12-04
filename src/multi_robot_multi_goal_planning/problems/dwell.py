@@ -516,6 +516,14 @@ class _ParallelDwellBase(BaseProblem):
         tolerance: Optional[float] = None,
         **kwargs,
     ) -> bool:
+        if self._dwell_task_info:
+            q1_arr = q1.state()
+            q2_arr = q2.state()
+            for r_idx, tid in enumerate(mode.task_ids):
+                if tid in self._dwell_task_info:
+                    s_out, e_out = self._phys_slice_outer[r_idx]
+                    if float(np.max(np.abs(q2_arr[s_out:e_out] - q1_arr[s_out:e_out]))) > 1e-6:
+                        return False
         q1_in = self._to_inner_q(q1)
         q2_in = self._to_inner_q(q2)
         inner_mode = self._inner_mode_for(mode)
