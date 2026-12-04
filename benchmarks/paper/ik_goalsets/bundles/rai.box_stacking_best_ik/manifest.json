@@ -1,0 +1,223 @@
+{
+ "scene": "rai.box_stacking",
+ "source_seed": 2,
+ "archive_path": "20251123_131724_convergence_rai.box_stacking/birrt/1/path_60.json",
+ "archive_path_sha256": "55bf05e025a0ed80f6ccd22c7b5d1b0b838a6d85ec34111c666c311e2b199429",
+ "files": {
+  "problem.json": "2f0be47a990eab7a37d2110406d2fe9be9bc6ee90c2d7fbab5555f527544d26b",
+  "scene.g": "cdaba072919b6089e8faa249f2eda2e50eab6887fd05802e17dbac80c7b889de"
+ },
+ "exact_pose_roundtrip_error": 3.1086244689504383e-15,
+ "goal_replacement_audit": [
+  {
+   "task": 0,
+   "old_robots": [
+    "a3_ur_"
+   ],
+   "robots": [
+    "a3_ur_"
+   ],
+   "goal_change_l2": 0.05981046153377573
+  },
+  {
+   "task": 1,
+   "old_robots": [
+    "a3_ur_"
+   ],
+   "robots": [
+    "a3_ur_"
+   ],
+   "goal_change_l2": 0.07641109232560689
+  },
+  {
+   "task": 2,
+   "old_robots": [
+    "a2_ur_"
+   ],
+   "robots": [
+    "a2_ur_"
+   ],
+   "goal_change_l2": 0.06889879839402253
+  },
+  {
+   "task": 3,
+   "old_robots": [
+    "a2_ur_"
+   ],
+   "robots": [
+    "a2_ur_"
+   ],
+   "goal_change_l2": 0.07604350657065909
+  },
+  {
+   "task": 4,
+   "old_robots": [
+    "a1_ur_"
+   ],
+   "robots": [
+    "a1_ur_"
+   ],
+   "goal_change_l2": 0.05266235576588579
+  },
+  {
+   "task": 5,
+   "old_robots": [
+    "a1_ur_"
+   ],
+   "robots": [
+    "a1_ur_"
+   ],
+   "goal_change_l2": 0.06007667783164781
+  },
+  {
+   "task": 6,
+   "old_robots": [
+    "a2_ur_"
+   ],
+   "robots": [
+    "a2_ur_"
+   ],
+   "goal_change_l2": 0.06212048245996967
+  },
+  {
+   "task": 7,
+   "old_robots": [
+    "a2_ur_"
+   ],
+   "robots": [
+    "a2_ur_"
+   ],
+   "goal_change_l2": 0.06902748548084824
+  },
+  {
+   "task": 8,
+   "old_robots": [
+    "a4_ur_"
+   ],
+   "robots": [
+    "a4_ur_"
+   ],
+   "goal_change_l2": 0.057219475908871026
+  },
+  {
+   "task": 9,
+   "old_robots": [
+    "a4_ur_"
+   ],
+   "robots": [
+    "a4_ur_"
+   ],
+   "goal_change_l2": 0.06287064300184299
+  },
+  {
+   "task": 10,
+   "old_robots": [
+    "a4_ur_"
+   ],
+   "robots": [
+    "a4_ur_"
+   ],
+   "goal_change_l2": 0.052619996028535045
+  },
+  {
+   "task": 11,
+   "old_robots": [
+    "a4_ur_"
+   ],
+   "robots": [
+    "a4_ur_"
+   ],
+   "goal_change_l2": 0.06439144250464668
+  },
+  {
+   "task": 12,
+   "old_robots": [
+    "a3_ur_"
+   ],
+   "robots": [
+    "a3_ur_"
+   ],
+   "goal_change_l2": 0.06454958754310983
+  },
+  {
+   "task": 13,
+   "old_robots": [
+    "a3_ur_"
+   ],
+   "robots": [
+    "a3_ur_"
+   ],
+   "goal_change_l2": 0.06947191062757502
+  },
+  {
+   "task": 14,
+   "old_robots": [
+    "a4_ur_"
+   ],
+   "robots": [
+    "a4_ur_"
+   ],
+   "goal_change_l2": 0.07085967758483797
+  },
+  {
+   "task": 15,
+   "old_robots": [
+    "a4_ur_"
+   ],
+   "robots": [
+    "a4_ur_"
+   ],
+   "goal_change_l2": 0.06461149188880976
+  }
+ ],
+ "archived_manifest_sha256": "0afe8a47f7b5c8440b4e82308839dd5b1c9bed5aa676064c9f70b046527a6095",
+ "multi_ik": {
+  "source_bundle": "/home/hval/git/pers/mrmg-devmain/benchmarks/paper/inputs/rai.box_stacking",
+  "source_manifest_sha256": "bb9cdcf455716151bdc0a904e4605070801c6c397fe826be016fd4bed8028d6f",
+  "starts": 200,
+  "min_dist": 0.05,
+  "seed": 0,
+  "solutions_per_task": {
+   "a3_ur_pick_obj02_0": 4,
+   "a3_ur_place_obj02_1": 4,
+   "a2_ur_pick_obj01_0": 4,
+   "a2_ur_place_obj01_1": 4,
+   "a1_ur_pick_obj21_0": 4,
+   "a1_ur_place_obj21_1": 4,
+   "a2_ur_pick_obj10_0": 4,
+   "a2_ur_place_obj10_1": 4,
+   "a4_ur_pick_obj20_0": 4,
+   "a4_ur_place_obj20_1": 4,
+   "a4_ur_pick_obj12_0": 4,
+   "a4_ur_place_obj12_1": 5,
+   "a3_ur_pick_obj22_0": 4,
+   "a3_ur_place_obj22_1": 4,
+   "a4_ur_pick_obj00_0": 2,
+   "a4_ur_place_obj00_1": 7,
+   "terminal": null
+  }
+ },
+ "best_ik": {
+  "from": "out/rai.box_stacking_multi_ik",
+  "assignment": {
+   "0": 0,
+   "1": 0,
+   "2": 0,
+   "3": 0,
+   "4": 0,
+   "5": 0,
+   "6": 0,
+   "7": 0,
+   "8": 0,
+   "9": 0,
+   "10": 0,
+   "11": 0,
+   "12": 0,
+   "13": 0,
+   "14": 0,
+   "15": 0
+  },
+  "bound": 10.133018066065581,
+  "bound_original": 10.133018066065581
+ }
+}

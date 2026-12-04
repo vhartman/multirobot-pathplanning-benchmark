@@ -1,0 +1,281 @@
+{
+ "scene": "rai.mobile_wall_four",
+ "source_seed": 2,
+ "archive_path": "20251123_170103_convergence_rai.mobile_wall_four/birrt/1/path_102.json",
+ "archive_path_sha256": "a42c9747ea7113b17d8d774a346921a2ed933f41c6068568cf41636438a2bfb5",
+ "files": {
+  "problem.json": "a2a4f4ce2c3efd95dfb827b7bed7aa3cc6ef7a0b09a8e2f66e9b7660395f306a",
+  "scene.g": "63070ab3d4905d5298f7921251ad1c4436b280b3d404d4625a0645c41648b127"
+ },
+ "exact_pose_roundtrip_error": 0.0,
+ "goal_replacement_audit": [
+  {
+   "task": 0,
+   "old_robots": [
+    "a0_"
+   ],
+   "robots": [
+    "a0_"
+   ],
+   "archived_goal_drift_l2": 0.0,
+   "goal_source": "first archived incumbent",
+   "goal_change_l2": 0.0
+  },
+  {
+   "task": 1,
+   "old_robots": [
+    "a0_"
+   ],
+   "robots": [
+    "a0_"
+   ],
+   "archived_goal_drift_l2": 0.0,
+   "goal_source": "first archived incumbent",
+   "goal_change_l2": 0.0
+  },
+  {
+   "task": 2,
+   "old_robots": [
+    "a0_"
+   ],
+   "robots": [
+    "a0_"
+   ],
+   "archived_goal_drift_l2": 0.0,
+   "goal_source": "first archived incumbent",
+   "goal_change_l2": 0.0
+  },
+  {
+   "task": 3,
+   "old_robots": [
+    "a0_"
+   ],
+   "robots": [
+    "a0_"
+   ],
+   "archived_goal_drift_l2": 0.0,
+   "goal_source": "first archived incumbent",
+   "goal_change_l2": 0.0
+  },
+  {
+   "task": 4,
+   "old_robots": [
+    "a1_"
+   ],
+   "robots": [
+    "a1_"
+   ],
+   "archived_goal_drift_l2": 0.0,
+   "goal_source": "first archived incumbent",
+   "goal_change_l2": 0.0
+  },
+  {
+   "task": 5,
+   "old_robots": [
+    "a1_"
+   ],
+   "robots": [
+    "a1_"
+   ],
+   "archived_goal_drift_l2": 0.0,
+   "goal_source": "first archived incumbent",
+   "goal_change_l2": 0.0
+  },
+  {
+   "task": 6,
+   "old_robots": [
+    "a1_"
+   ],
+   "robots": [
+    "a1_"
+   ],
+   "archived_goal_drift_l2": 0.0,
+   "goal_source": "first archived incumbent",
+   "goal_change_l2": 0.0
+  },
+  {
+   "task": 7,
+   "old_robots": [
+    "a1_"
+   ],
+   "robots": [
+    "a1_"
+   ],
+   "archived_goal_drift_l2": 0.0,
+   "goal_source": "first archived incumbent",
+   "goal_change_l2": 0.0
+  },
+  {
+   "task": 8,
+   "old_robots": [
+    "a2_"
+   ],
+   "robots": [
+    "a2_"
+   ],
+   "archived_goal_drift_l2": 0.0,
+   "goal_source": "first archived incumbent",
+   "goal_change_l2": 0.0
+  },
+  {
+   "task": 9,
+   "old_robots": [
+    "a2_"
+   ],
+   "robots": [
+    "a2_"
+   ],
+   "archived_goal_drift_l2": 0.0,
+   "goal_source": "first archived incumbent",
+   "goal_change_l2": 0.0
+  },
+  {
+   "task": 10,
+   "old_robots": [
+    "a2_"
+   ],
+   "robots": [
+    "a2_"
+   ],
+   "archived_goal_drift_l2": 0.0,
+   "goal_source": "first archived incumbent",
+   "goal_change_l2": 0.0
+  },
+  {
+   "task": 11,
+   "old_robots": [
+    "a2_"
+   ],
+   "robots": [
+    "a2_"
+   ],
+   "archived_goal_drift_l2": 0.0,
+   "goal_source": "first archived incumbent",
+   "goal_change_l2": 0.0
+  },
+  {
+   "task": 12,
+   "old_robots": [
+    "a3_"
+   ],
+   "robots": [
+    "a3_"
+   ],
+   "archived_goal_drift_l2": 0.0,
+   "goal_source": "first archived incumbent",
+   "goal_change_l2": 0.0
+  },
+  {
+   "task": 13,
+   "old_robots": [
+    "a3_"
+   ],
+   "robots": [
+    "a3_"
+   ],
+   "archived_goal_drift_l2": 5.551115123125783e-17,
+   "goal_source": "first archived incumbent",
+   "goal_change_l2": 0.0
+  },
+  {
+   "task": 14,
+   "old_robots": [
+    "a3_"
+   ],
+   "robots": [
+    "a3_"
+   ],
+   "archived_goal_drift_l2": 0.0,
+   "goal_source": "first archived incumbent",
+   "goal_change_l2": 0.0
+  },
+  {
+   "task": 15,
+   "old_robots": [
+    "a3_"
+   ],
+   "robots": [
+    "a3_"
+   ],
+   "archived_goal_drift_l2": 0.0,
+   "goal_source": "first archived incumbent",
+   "goal_change_l2": 0.0
+  }
+ ],
+ "renamed_duplicate_visual_frames": [
+  {
+   "old": "a0_gripper",
+   "new": "a0_gripper__visual_19"
+  },
+  {
+   "old": "a1_gripper",
+   "new": "a1_gripper__visual_41"
+  },
+  {
+   "old": "a2_gripper",
+   "new": "a2_gripper__visual_63"
+  },
+  {
+   "old": "a3_gripper",
+   "new": "a3_gripper__visual_85"
+  }
+ ],
+ "geometry_variant": "Original rounded mobile collision bases; remaining frozen geometry and all archived goals unchanged; RAI only",
+ "original_manifest_sha256": "da2b605fe990f4d377cdebba7c5ab61a9e94b5167c8af167eb5926f9a8defcab",
+ "restored_rounded_bases": [
+  "a0_base_coll",
+  "a1_base_coll",
+  "a2_base_coll",
+  "a3_base_coll"
+ ],
+ "archived_manifest_sha256": "ece229342ba7ba6f984f028265a4c429371717e40dca8db031dc3e8f45fcc559",
+ "multi_ik": {
+  "source_bundle": "/home/hval/git/pers/mrmg-devmain/benchmarks/paper/inputs/rai.mobile_wall_four",
+  "source_manifest_sha256": "aabb13e8fbb129d2f4e06bb5860b3094cac23bc1a1ccedc73dc80bb96faa89db",
+  "starts": 200,
+  "min_dist": 0.05,
+  "seed": 0,
+  "solutions_per_task": {
+   "a0_pick_obj_10_0": 1,
+   "a0_place_obj_10_1": 2,
+   "a0_pick_obj_00_0": 1,
+   "a0_place_obj_00_1": 1,
+   "a1_pick_obj_11_0": 1,
+   "a1_place_obj_11_1": 1,
+   "a1_pick_obj_01_0": 2,
+   "a1_place_obj_01_1": 1,
+   "a2_pick_obj_12_0": 1,
+   "a2_place_obj_12_1": 1,
+   "a2_pick_obj_02_0": 2,
+   "a2_place_obj_02_1": 1,
+   "a3_pick_obj_13_0": 1,
+   "a3_place_obj_13_1": 1,
+   "a3_pick_obj_03_0": 4,
+   "a3_place_obj_03_1": 4,
+   "terminal": null
+  }
+ },
+ "best_ik": {
+  "from": "out/rai.mobile_wall_four_multi_ik",
+  "assignment": {
+   "0": 0,
+   "1": 0,
+   "2": 0,
+   "3": 0,
+   "4": 0,
+   "5": 0,
+   "6": 0,
+   "7": 0,
+   "8": 0,
+   "9": 0,
+   "10": 0,
+   "11": 0,
+   "12": 0,
+   "13": 0,
+   "14": 2,
+   "15": 1
+  },
+  "bound": 12.55265832207997,
+  "bound_original": 12.553895569438502
+ }
+}

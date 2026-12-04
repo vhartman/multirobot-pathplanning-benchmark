@@ -1,0 +1,248 @@
+{
+ "scene": "rai.eggcartons",
+ "source_seed": 2,
+ "archive_path": "20251123_063211_convergence_rai.eggcartons/birrt/1/path_87.json",
+ "archive_path_sha256": "8a3674b8896f9e7275d5c93007906413a6a9ca516d49f373533aa07138ee02ec",
+ "files": {
+  "problem.json": "b39984da9ebd52dbcebb31bd6ad2ce4fa7c3abca4853d12beb8d803fbbf19483",
+  "scene.g": "1d572797ad7bdd638b9f3b2c5194c518370e07ecf6c2ae7a905dabaead7f87c8"
+ },
+ "exact_pose_roundtrip_error": 1.5543122344752192e-15,
+ "goal_replacement_audit": [
+  {
+   "task": 0,
+   "old_robots": [
+    "a1_"
+   ],
+   "robots": [
+    "a1_"
+   ],
+   "goal_change_l2": 0.0
+  },
+  {
+   "task": 1,
+   "old_robots": [
+    "a1_"
+   ],
+   "robots": [
+    "a1_"
+   ],
+   "goal_change_l2": 0.0
+  },
+  {
+   "task": 2,
+   "old_robots": [
+    "a1_"
+   ],
+   "robots": [
+    "a1_"
+   ],
+   "goal_change_l2": 0.0
+  },
+  {
+   "task": 3,
+   "old_robots": [
+    "a1_"
+   ],
+   "robots": [
+    "a1_"
+   ],
+   "goal_change_l2": 0.0
+  },
+  {
+   "task": 14,
+   "old_robots": [
+    "a2_"
+   ],
+   "robots": [
+    "a2_"
+   ],
+   "goal_change_l2": 0.0
+  },
+  {
+   "task": 15,
+   "old_robots": [
+    "a2_"
+   ],
+   "robots": [
+    "a2_"
+   ],
+   "goal_change_l2": 1.1102230246251565e-16
+  },
+  {
+   "task": 16,
+   "old_robots": [
+    "a2_"
+   ],
+   "robots": [
+    "a2_"
+   ],
+   "goal_change_l2": 0.0
+  },
+  {
+   "task": 17,
+   "old_robots": [
+    "a2_"
+   ],
+   "robots": [
+    "a2_"
+   ],
+   "goal_change_l2": 0.0
+  },
+  {
+   "task": 8,
+   "old_robots": [
+    "a1_"
+   ],
+   "robots": [
+    "a1_"
+   ],
+   "goal_change_l2": 0.0
+  },
+  {
+   "task": 9,
+   "old_robots": [
+    "a1_"
+   ],
+   "robots": [
+    "a1_"
+   ],
+   "goal_change_l2": 0.0
+  },
+  {
+   "task": 6,
+   "old_robots": [
+    "a1_"
+   ],
+   "robots": [
+    "a1_"
+   ],
+   "goal_change_l2": 0.0
+  },
+  {
+   "task": 7,
+   "old_robots": [
+    "a1_"
+   ],
+   "robots": [
+    "a1_"
+   ],
+   "goal_change_l2": 0.0
+  },
+  {
+   "task": 10,
+   "old_robots": [
+    "a1_"
+   ],
+   "robots": [
+    "a1_"
+   ],
+   "goal_change_l2": 0.0
+  },
+  {
+   "task": 11,
+   "old_robots": [
+    "a1_"
+   ],
+   "robots": [
+    "a1_"
+   ],
+   "goal_change_l2": 0.0
+  },
+  {
+   "task": 12,
+   "old_robots": [
+    "a2_"
+   ],
+   "robots": [
+    "a2_"
+   ],
+   "goal_change_l2": 0.0
+  },
+  {
+   "task": 13,
+   "old_robots": [
+    "a2_"
+   ],
+   "robots": [
+    "a2_"
+   ],
+   "goal_change_l2": 0.0
+  },
+  {
+   "task": 4,
+   "old_robots": [
+    "a1_"
+   ],
+   "robots": [
+    "a1_"
+   ],
+   "goal_change_l2": 0.0
+  },
+  {
+   "task": 5,
+   "old_robots": [
+    "a1_"
+   ],
+   "robots": [
+    "a1_"
+   ],
+   "goal_change_l2": 0.0
+  }
+ ],
+ "archived_manifest_sha256": "8cb94eeb6b900824d4cbd7dd1962b6c2933521fcfdfb2c1dd7ca058bfaf7a56a",
+ "multi_ik": {
+  "source_bundle": "/home/hval/git/pers/mrmg-devmain/benchmarks/paper/inputs/rai.eggcartons",
+  "source_manifest_sha256": "5ae8cddb5b3b35e7e0e317e70bbf8be69e913455b81472f2de5308fcf858ac85",
+  "starts": 200,
+  "min_dist": 0.05,
+  "seed": 0,
+  "solutions_per_task": {
+   "a1__pickobj000": 4,
+   "a1__placeobj000": 4,
+   "a1__pickobj010": 2,
+   "a1__placeobj010": 4,
+   "a1__pickobj020": 4,
+   "a1__placeobj020": 4,
+   "a1__pickobj011": 4,
+   "a1__placeobj011": 4,
+   "a1__pickobj012": 4,
+   "a1__placeobj012": 4,
+   "a1__pickobj022": 2,
+   "a1__placeobj022": 4,
+   "a2__pickobj001": 2,
+   "a2__placeobj001": 4,
+   "a2__pickobj021": 4,
+   "a2__placeobj021": 4,
+   "a2__pickobj002": 4,
+   "a2__placeobj002": 4,
+   "terminal": null
+  },
+  "dropped_on_comotion": []
+ },
+ "best_ik": {
+  "from": "out/rai.eggcartons_multi_ik",
+  "assignment": {
+   "0": 0,
+   "1": 0,
+   "2": 0,
+   "3": 0,
+   "4": 0,
+   "5": 0,
+   "6": 0,
+   "7": 0,
+   "8": 0,
+   "9": 0,
+   "10": 0,
+   "11": 0,
+   "12": 0,
+   "13": 0,
+   "14": 0,
+   "15": 0,
+   "16": 0,
+   "17": 0
+  },
+  "bound": 33.84853599489801,
+  "bound_original": 33.84853599489801
+ }
+}

@@ -1,0 +1,163 @@
+{
+ "scene": "rai.pyramid",
+ "source_seed": 2,
+ "archive_path": "20251123_122637_convergence_rai.pyramid/birrt/1/path_9.json",
+ "archive_path_sha256": "54ff9593320ced28735b3dd48d62ecd23a9592ed4c9a158033b269853a9688ba",
+ "files": {
+  "problem.json": "82d01bed063c20efb24115d548a56135e3ff16d09718bf7c5f27c105eef61b7d",
+  "scene.g": "47a31d856866a456aca2a758c1aa0ae4e0936eff4f1f86c58a1fcc30a04d3e4e"
+ },
+ "exact_pose_roundtrip_error": 3.1086244689504383e-15,
+ "goal_replacement_audit": [
+  {
+   "task": 0,
+   "old_robots": [
+    "a1_ur_"
+   ],
+   "robots": [
+    "a1_ur_"
+   ],
+   "goal_change_l2": 0.0
+  },
+  {
+   "task": 1,
+   "old_robots": [
+    "a1_ur_"
+   ],
+   "robots": [
+    "a1_ur_"
+   ],
+   "goal_change_l2": 0.0
+  },
+  {
+   "task": 2,
+   "old_robots": [
+    "a1_ur_"
+   ],
+   "robots": [
+    "a1_ur_"
+   ],
+   "goal_change_l2": 0.0
+  },
+  {
+   "task": 3,
+   "old_robots": [
+    "a1_ur_"
+   ],
+   "robots": [
+    "a1_ur_"
+   ],
+   "goal_change_l2": 0.0
+  },
+  {
+   "task": 4,
+   "old_robots": [
+    "a1_ur_"
+   ],
+   "robots": [
+    "a1_ur_"
+   ],
+   "goal_change_l2": 0.0
+  },
+  {
+   "task": 5,
+   "old_robots": [
+    "a1_ur_"
+   ],
+   "robots": [
+    "a1_ur_"
+   ],
+   "goal_change_l2": 0.0
+  },
+  {
+   "task": 6,
+   "old_robots": [
+    "a3_ur_"
+   ],
+   "robots": [
+    "a3_ur_"
+   ],
+   "goal_change_l2": 0.0
+  },
+  {
+   "task": 7,
+   "old_robots": [
+    "a3_ur_"
+   ],
+   "robots": [
+    "a3_ur_"
+   ],
+   "goal_change_l2": 0.0
+  },
+  {
+   "task": 8,
+   "old_robots": [
+    "a2_ur_"
+   ],
+   "robots": [
+    "a2_ur_"
+   ],
+   "goal_change_l2": 0.0
+  },
+  {
+   "task": 9,
+   "old_robots": [
+    "a2_ur_"
+   ],
+   "robots": [
+    "a2_ur_"
+   ],
+   "goal_change_l2": 0.0
+  },
+  {
+   "task": 10,
+   "old_robots": [
+    "a3_ur_"
+   ],
+   "robots": [
+    "a3_ur_"
+   ],
+   "goal_change_l2": 0.0
+  },
+  {
+   "task": 11,
+   "old_robots": [
+    "a3_ur_"
+   ],
+   "robots": [
+    "a3_ur_"
+   ],
+   "goal_change_l2": 0.0
+  }
+ ],
+ "archived_manifest_sha256": "534b5175bd82d6c2d6635d4bf3f5e769de3f912bb1f06b0712aab9332aac2c17",
+ "multi_ik": {
+  "source_bundle": "/home/hval/git/pers/mrmg-devmain/benchmarks/paper/inputs/rai.pyramid",
+  "source_manifest_sha256": "526dfc6085740064e4463a4ca20ec24b1a9db478671498028deb59016e6e8a73",
+  "starts": 200,
+  "min_dist": 0.05,
+  "seed": 0,
+  "solutions_per_task": {
+   "a1_ur_pick_obj0_0": 7,
+   "a1_ur_place_obj0_1": 4,
+   "a1_ur_pick_obj1_0": 7,
+   "a1_ur_place_obj1_1": 4,
+   "a1_ur_pick_obj2_0": 7,
+   "a1_ur_place_obj2_1": 4,
+   "a3_ur_pick_obj3_0": 7,
+   "a3_ur_place_obj3_1": 4,
+   "a2_ur_pick_obj4_0": 6,
+   "a2_ur_place_obj4_1": 4,
+   "a3_ur_pick_obj5_0": 7,
+   "a3_ur_place_obj5_1": 4,
+   "terminal": null
+  },
+  "dropped_on_comotion": []
+ },
+ "cpbbest_ik": {
+  "from": "out/rai.pyramid_multi_ik",
+  "assignment": {},
+  "cpb": 13.83779209700438,
+  "cpb_original": 13.83779209700438
+ }
+}
