@@ -424,7 +424,8 @@ class CompositePRM(BasePlanner):
         print(f"[DEBUG SKILL ENTRY] Mode: {mode.id} | Strategy: {self.config.skill_lane_strategy} | Candidates: {len(candidate_entry_nodes)}")
         q_entry = entry_node.state.q.state()
 
-        # Reset env before rollout begins # TODO (check, but solved multi_agent_scripted_insert problem)
+        # Ensure scenegraph is synced to `mode` before skill rollout!
+        self.env.set_to_mode(mode)
         self.env.C.setJointState(q_entry)
 
         # 4. Rollout skill

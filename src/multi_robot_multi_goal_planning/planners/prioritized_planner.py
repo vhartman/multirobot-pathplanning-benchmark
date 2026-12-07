@@ -2075,14 +2075,13 @@ class PrioritizedPlanner(BasePlanner):
         info = {"costs": [], "times": [], "paths": []}
         best_path = None
         computation_start_time = time.time()
-        skill_times = set() # Add skills back to trajectory (finalization step 6.)
-
         # OUTTER LOOP: Try different task sequences
         while True:
             if ptc.should_terminate(0, time.time() - computation_start_time):
                 break # Time budget exhausted
             
             # Step 1: create a fresh plan 
+            skill_times = set() # Per-sequence skill timestamps (avoid cross-sequence leak)
             robot_paths = MultiRobotPath(q0, m0, robots)  # Stores individual path segments for every robot
             seq_index = 0
             success = False

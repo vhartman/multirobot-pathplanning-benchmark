@@ -101,7 +101,11 @@ def constant_task_runs(path: List[State], robot: int, env, min_span: int = 2):
     for k in range(1, len(path) + 1):
         if k == len(path) or task_ids[k] != task_ids[start]:
             task_id = task_ids[start]
-            is_skill = task_id is not None and getattr(env.tasks[task_id], "skill", None) is not None
+            is_skill = (
+                task_id is not None
+                and getattr(env.tasks[task_id], "skill", None) is not None
+                and env.robots[robot] in env.tasks[task_id].robots
+            )
             if not is_skill and k - 1 - start >= min_span:
                 runs.append((start, k - 1))
             start = k
@@ -137,8 +141,8 @@ def full_run_gain(env: BaseProblem, path: List[State], robot: int, lo: int, hi: 
             r_cnt += dim
         straightened.append(State(q0.from_flat(q), path[lo + k].mode))
 
-    return path_cost(path[lo : hi + 1], env.batch_config_cost) - path_cost(
-        straightened, env.batch_config_cost
+    return path_cost(path[lo : hi + 1], env.batch_config_cost, env=env) - path_cost(
+        straightened, env.batch_config_cost, env=env
     )
 
 
