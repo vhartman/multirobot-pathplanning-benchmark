@@ -796,6 +796,9 @@ class BaseRRTstar(BasePlanner):
             goal_set_bounds=self.goal_set_bounds if config.goal_set_prior != "none" else None,
         )
         self.start_time = time.time()
+        self._call_start_time = self.start_time
+        self._elapsed_prior_s = 0.0
+        self._paused_at: Optional[float] = None
         self.costs = []
         self.times = []
         self.all_paths = []
@@ -991,8 +994,9 @@ class BaseRRTstar(BasePlanner):
 
     def _planning_expired(self):
         ptc = getattr(self, "_planning_ptc", None)
+        call_t0 = getattr(self, "_call_start_time", self.start_time)
         return ptc is not None and ptc.should_terminate(
-            getattr(self, "_planning_iteration", 1), time.time() - self.start_time)
+            getattr(self, "_planning_iteration", 1), time.time() - call_t0)
 
     def _timed_edge_collision_free(
         self, q1: "Configuration", q2: "Configuration", mode: "Mode"
@@ -2625,8 +2629,11 @@ class BaseRRTstar(BasePlanner):
             return
         if not self.env.is_terminal_mode(path[-1].mode):
             return
+        t_elapsed = getattr(self, "_elapsed_prior_s", 0.0) + (
+            time.time() - getattr(self, "_call_start_time", self.start_time)
+        )
         self.costs.append(cost)
-        self.times.append(time.time() - self.start_time)
+        self.times.append(t_elapsed)
         self.all_paths.append(path)
         if self.goal_set_focus is not None:
             self.goal_set_focus.on_new_incumbent(path)
@@ -2636,7 +2643,7 @@ class BaseRRTstar(BasePlanner):
             if len(modes) == 0 or s.mode.task_ids != modes[-1]:
                 modes.append(s.mode.task_ids)
 
-        print(f"New cost: {cost} at time {time.time() - self.start_time}")
+        print(f"New cost: {cost} at time {t_elapsed}")
         print("Modes: ", modes)
 
     def generate_path(

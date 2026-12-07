@@ -472,13 +472,26 @@ class BidirectionalRRTstar(BaseRRTstar):
         self,
         ptc: PlannerTerminationCondition,
         optimize: bool = True,
+        resume: bool = False,
     ) -> Tuple[List[State] | None, Dict[str, Any]]:
         i = 0
         self._planning_ptc = ptc
         self._planning_iteration = 1
-        if self.has_path_constraints and not self._collision_free(self.env.get_start_pos(), self.env.get_start_mode()):
-            raise ValueError("Start configuration violates constraints, bounds, or collisions")
-        self.initialize_planner()
+        now_t = time.time()
+        if resume and self.modes:
+            self._call_start_time = now_t
+            if self._paused_at is not None and self.shortcut_allocator is not None:
+                pause_dt = max(0.0, time.perf_counter() - self._paused_at)
+                self.shortcut_allocator._start += pause_dt
+            self._paused_at = None
+        else:
+            self.start_time = now_t
+            self._call_start_time = now_t
+            self._elapsed_prior_s = 0.0
+            self._paused_at = None
+            if self.has_path_constraints and not self._collision_free(self.env.get_start_pos(), self.env.get_start_mode()):
+                raise ValueError("Start configuration violates constraints, bounds, or collisions")
+            self.initialize_planner()
         while True:
             self.swap = True
             i += 1
@@ -612,27 +625,26 @@ class BidirectionalRRTstar(BaseRRTstar):
                 self.save_tree_data()
                 break
 
-            if ptc.should_terminate(i, time.time() - self.start_time):
+            if ptc.should_terminate(i, time.time() - self._call_start_time):
                 print("Number of iterations: ", i)
                 break
 
         self.update_results_tracking(self.operation.cost, self.operation.path)
+        self._elapsed_prior_s += time.time() - self._call_start_time
+        self._paused_at = time.perf_counter()
         info = {"costs": self.costs, "times": self.times, "paths": self.all_paths}
-        # print(self.mode_validation.counter)
 
-        # if hasattr(self, "sample_attempts"):
-        #     print("succ", self.succ_samples)
-        #     print("attempts", self.sample_attempts)
-        #     print("coll_checks", self.coll_checks)
-
-        # ensure that the mode-switch nodes are there once in every mode.
+        # ensure that the mode-switch nodes are there once in every mode (without mutating internal path on resume).
         path_w_doubled_modes = []
-        for i in range(len(self.operation.path)):
-            path_w_doubled_modes.append(self.operation.path[i])
+        raw_p = self.operation.path
+        for idx_p in range(len(raw_p)):
+            path_w_doubled_modes.append(raw_p[idx_p])
 
-            if i + 1 < len(self.operation.path) and self.operation.path[i].mode != self.operation.path[i + 1].mode:
-                path_w_doubled_modes.append(State(self.operation.path[i].q, self.operation.path[i + 1].mode))
+            if idx_p + 1 < len(raw_p) and raw_p[idx_p].mode != raw_p[idx_p + 1].mode:
+                if not np.array_equal(raw_p[idx_p].q.state(), raw_p[idx_p + 1].q.state()):
+                    path_w_doubled_modes.append(State(raw_p[idx_p].q, raw_p[idx_p + 1].mode))
 
-        self.operation.path = path_w_doubled_modes
+        if not resume:
+            self.operation.path = path_w_doubled_modes
 
-        return self.operation.path, info
+        return path_w_doubled_modes, info
