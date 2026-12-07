@@ -642,12 +642,18 @@ class rai_single_arm_husky_stacking(SequenceMixin, rai_env):
         self._set_default_safe_pose()
 
 
-@register("rai.husky_bimanual_stacking")
+@register(
+    [
+        ("rai.husky_bimanual_stacking", {}),
+        ("rai.husky_bimanual_stacking_multi_ik", {"num_ik": 8}),
+    ]
+)
 class rai_bimanual_husky_stacking(SequenceMixin, rai_env):
-    def __init__(self, skip_ik: bool = False):
-        self.C, [k1, k2, k3, k4] = rai_config.make_husky_bimanual_box_stacking_env(
-            skip_ik=skip_ik
+    def __init__(self, skip_ik: bool = False, num_ik: int = 1):
+        self.C, keyframes_all = rai_config.make_husky_bimanual_box_stacking_env(
+            skip_ik=skip_ik, num_ik=num_ik
         )
+        [k1, k2, k3, k4] = keyframes_all
 
         self.robots = ["a1", "a2"]
         rai_env.__init__(self)
@@ -688,67 +694,75 @@ class rai_bimanual_husky_stacking(SequenceMixin, rai_env):
 
             return constraints
 
+        def _wrap_husky_goal(entry):
+            if isinstance(entry, list):
+                return SingleGoal(entry[0]) if len(entry) == 1 else GoalSet(list(entry))
+            return SingleGoal(entry)
+
+        def _witness(entry):
+            return entry[0] if isinstance(entry, list) else entry
+
         self.tasks = [
             # joint
             Task(
                 "pick_0",
                 self.robots,
-                SingleGoal(k1[0]),
+                _wrap_husky_goal(k1[0]),
                 "pick",
                 frames=["a2_ur_vacuum", "obj0"],
             ),
             Task(
                 "place_0",
                 self.robots,
-                SingleGoal(k1[1]),
+                _wrap_husky_goal(k1[1]),
                 "place",
                 frames=["table", "obj0"],
-                constraints = get_picking_constraints(k1[1])
+                constraints = get_picking_constraints(_witness(k1[1]))
             ),
             Task(
                 "pick_1",
                 self.robots,
-                SingleGoal(k2[0]),
+                _wrap_husky_goal(k2[0]),
                 "pick",
                 frames=["a2_ur_vacuum", "obj1"],
             ),
             Task(
                 "place_1",
                 self.robots,
-                SingleGoal(k2[1]),
+                _wrap_husky_goal(k2[1]),
                 "place",
                 frames=["table", "obj1"],
-                constraints = get_picking_constraints(k2[1])
+                constraints = get_picking_constraints(_witness(k2[1]))
             ),
             Task(
                 "pick_2",
                 self.robots,
-                SingleGoal(k3[0]),
+                _wrap_husky_goal(k3[0]),
                 "pick",
                 frames=["a2_ur_vacuum", "obj2"],
             ),
             Task(
                 "place_2",
                 self.robots,
-                SingleGoal(k3[1]),
+                _wrap_husky_goal(k3[1]),
                 "place",
                 frames=["table", "obj2"],
-                constraints = get_picking_constraints(k3[1])
+                constraints = get_picking_constraints(_witness(k3[1]))
             ),
             Task(
                 "pick_3",
                 self.robots,
-                SingleGoal(k4[0]),
+                _wrap_husky_goal(k4[0]),
                 "pick",
                 frames=["a2_ur_vacuum", "obj3"],
             ),
             Task(
                 "place_3",
                 self.robots,
-                SingleGoal(k4[1]),
+                _wrap_husky_goal(k4[1]),
                 "place",
                 frames=["table", "obj3"],
-                constraints = get_picking_constraints(k4[1])
+                constraints = get_picking_constraints(_witness(k4[1]))
             ),
             # terminal mode
             Task(
@@ -1608,8 +1622,10 @@ class CarrierOpenArmSorting(SequenceMixin, rai_env):
 
 @register([
     ('rai.ur5_mixed_assembly', {'num_layers': 2}),
+    ('rai.ur5_mixed_assembly_multi_ik', {'num_layers': 2, 'num_ik': 6}),
     ('rai.ur5_mixed_assembly_one', {'num_layers': 1}),
     ('rai.ur5_mixed_assembly_obstacles', {'num_layers': 2, 'obstacles': True}),
+    ('rai.ur5_mixed_assembly_obstacles_multi_ik', {'num_layers': 2, 'obstacles': True, 'num_ik': 6}),
     ('rai.ur5_mixed_assembly_one_obstacles', {'num_layers': 1, 'obstacles': True}),
 ])
 class UR5MixedAssembly(SequenceMixin, rai_env):
@@ -1618,9 +1634,9 @@ class UR5MixedAssembly(SequenceMixin, rai_env):
     Single-arm goals constrain only the working arm. Relative gripper pose
     constraints are active only while carrying a beam, not while approaching it.
     """
-    def __init__(self, num_layers=2, keyframe_seed=31, obstacles=False, skip_ik: bool = False):
+    def __init__(self, num_layers=2, keyframe_seed=31, obstacles=False, num_ik: int = 1, skip_ik: bool = False):
         self.C, operations = rai_config.make_ur5_mixed_assembly_env(
-            num_layers, keyframe_seed, obstacles, skip_ik=skip_ik
+            num_layers, keyframe_seed, obstacles, skip_ik=skip_ik, num_ik=num_ik
         )
         self.robots = ['a1', 'a2']
         rai_env.__init__(self)
@@ -1644,9 +1660,13 @@ class UR5MixedAssembly(SequenceMixin, rai_env):
                     direction, _ = self.C.eval(feature, grippers)
                     constraints.append(AffineRelativeFrameOrientationConstraint(grippers, axis, direction.copy(), 1e-3))
             obj = op['object']
+            pick_cands = [q[indices].copy() for q in op.get('pick_set', [op['pick']])]
+            place_cands = [q[indices].copy() for q in op.get('place_set', [op['place']])]
+            pick_goal = SingleGoal(pick_cands[0]) if len(pick_cands) == 1 else GoalSet(pick_cands)
+            place_goal = SingleGoal(place_cands[0]) if len(place_cands) == 1 else GoalSet(place_cands)
             self.tasks.extend((
-                Task(f'pick_{obj}', robots, SingleGoal(op['pick'][indices]), 'pick', frames=[grippers[op['arms'][0]-1], obj]),
-                Task(f'place_{obj}', robots, SingleGoal(op['place'][indices]), 'place', frames=['table', obj], constraints=constraints),
+                Task(f'pick_{obj}', robots, pick_goal, 'pick', frames=[grippers[op['arms'][0]-1], obj]),
+                Task(f'place_{obj}', robots, place_goal, 'place', frames=['table', obj], constraints=constraints),
             ))
         self.C.setJointState(home)
         self.tasks.append(Task('terminal', self.robots, SingleGoal(home)))

@@ -6,7 +6,7 @@ from scipy.optimize import least_squares
 
 from multi_robot_multi_goal_planning.assets import ASSET_ROOT
 from ...core.registry import register
-from ...core.goals import SingleGoal
+from ...core.goals import GoalSet, SingleGoal
 from ...core.constraints import (
     AffineConfigurationSpaceEqualityConstraint,
     RelativeAffineTaskSpaceEqualityConstraint,
@@ -106,6 +106,221 @@ def _solve_pose(C, targets, initial, rng, indices=None, attempts=40, exclusions=
     )
 
 
+def _make_goal(sols):
+    """Wrap one or more goal vectors in SingleGoal (1) or GoalSet (>1)."""
+    if len(sols) == 1:
+        return SingleGoal(sols[0])
+    return GoalSet(list(sols))
+
+
+def _widen_ur5_revolute_limits(C, arm_prefix: str, limit: float = 2.0 * np.pi) -> None:
+    """Widen continuous-range UR5 revolute joints (pan and wrists) to ``[-limit, +limit]``."""
+    q_cur = C.getJointState().copy()
+    for suffix in (
+        "ur_shoulder_pan_joint",
+        "ur_wrist_1_joint",
+        "ur_wrist_2_joint",
+        "ur_wrist_3_joint",
+    ):
+        frame = C.getFrame(f"{arm_prefix}_{suffix}", False)
+        if frame is None:
+            continue
+        attrs = frame.getAttributes()
+        jt_name = attrs.get("joint")
+        if jt_name is None or not hasattr(ry.JT, jt_name):
+            continue
+        frame.setJoint(getattr(ry.JT, jt_name), limits=[-float(limit), float(limit)])
+    C.setJointState(q_cur)
+
+
+def _expand_wrapped_iks(
+    sols,
+    lo,
+    hi,
+    indices,
+    *,
+    min_abs: float = 0.5 * np.pi,
+    max_abs: float = 1.5 * np.pi,
+    tol: float = 1e-3,
+):
+    """Append kinematically identical ``±2π`` single-joint wrapped copies inside ``[lo, hi]``.
+
+    Only joints whose limit span exceeds ``2π`` are wrapped, and only when the base angle
+    sits past ``±min_abs`` so the wrapped equivalent stays within ``±max_abs`` (avoiding
+    combinatorial blowup while eliminating ``±π`` seam detours).
+    """
+    indices = np.asarray(indices)
+    lo = np.asarray(lo, dtype=float)
+    hi = np.asarray(hi, dtype=float)
+    wrappable = [
+        loc for loc in range(len(indices)) if float(hi[loc] - lo[loc]) > 2.0 * np.pi + tol
+    ]
+    if not wrappable:
+        return list(sols)
+    out = [q.copy() for q in sols]
+    seen = [q[indices].copy() for q in out]
+    for q in sols:
+        x = q[indices]
+        for loc in wrappable:
+            val = float(x[loc])
+            if abs(val) <= min_abs:
+                continue
+            wrapped = val - (2.0 * np.pi if val > 0.0 else -2.0 * np.pi)
+            if wrapped < lo[loc] + tol or wrapped > hi[loc] - tol:
+                continue
+            if abs(wrapped) > max_abs:
+                continue
+            cand = q.copy()
+            cand[indices[loc]] = wrapped
+            cx = cand[indices]
+            if any(float(np.max(np.abs(cx - sx))) < 0.2 for sx in seen):
+                continue
+            out.append(cand)
+            seen.append(cx.copy())
+    return out
+
+
+def _solve_pose_ik_set(
+    C,
+    targets,
+    initial,
+    rng,
+    indices=None,
+    *,
+    num_ik: int = 1,
+    attempts: int = 48,
+    min_dist: float = 0.35,
+    exclusions=(),
+):
+    """Solve up to ``num_ik`` distinct collision-free IK branches for fixed target pose(s).
+
+    The first returned state is identical to ``_solve_pose`` and ``C`` is left at that
+    witness state so subsequent reparenting and constraint construction stay identical.
+    """
+    q0 = _solve_pose(
+        C, targets, initial, rng, indices=indices, attempts=40, exclusions=exclusions
+    )
+    if num_ik <= 1:
+        return [q0]
+
+    indices = np.arange(len(q0)) if indices is None else np.asarray(indices)
+    work = ry.Config()
+    work.addConfigurationCopy(C)
+    work.getJointState()
+    lo, hi = work.getJointLimits()[:, indices]
+    target_names = []
+    for i, (frame, pose) in enumerate(targets):
+        name = f"keyframe_target_set_{i}"
+        target = work.getFrame(name, False)
+        if target is None:
+            target = work.addFrame(name)
+        target.setPosition(pose[:3]).setQuaternion(pose[3:])
+        target_names.append((frame, name))
+
+    def evaluate(x, jac=False):
+        q = q0.copy()
+        q[indices] = x
+        work.setJointState(q)
+        values = [work.eval(ry.FS.poseDiff, pair) for pair in target_names]
+        if jac:
+            return np.vstack([J[:, indices] for _, J in values])
+        return np.concatenate([y for y, _ in values])
+
+    ik_rng = np.random.default_rng(int(np.sum(np.abs(q0) * 1e6)) % (2**31 - 1) + 17)
+    sols = [q0.copy()]
+    sol_xs = [q0[indices].copy()]
+
+    # Targeted branch flips for 6-DOF UR5 arms (shoulder/elbow/wrist flips) before random restarts
+    seeds = []
+    if len(indices) == 6:
+        x0 = q0[indices].copy()
+        for mask in (
+            (0.0, 0.0, -2.0 * x0[2], 0.0, 0.0, 0.0),
+            (np.pi, -np.pi - 2.0 * x0[1], -2.0 * x0[2], 0.0, 0.0, 0.0),
+            (0.0, 0.0, 0.0, np.pi, -2.0 * x0[4], np.pi),
+            (0.0, 0.0, -2.0 * x0[2], np.pi, -2.0 * x0[4], np.pi),
+            (np.pi, -np.pi - 2.0 * x0[1], 0.0, np.pi, -2.0 * x0[4], np.pi),
+        ):
+            cand = (x0 + np.asarray(mask) + np.pi) % (2.0 * np.pi) - np.pi
+            seeds.append(np.clip(cand, lo + 1e-9, hi - 1e-9))
+
+    lo_canon = np.maximum(lo, -np.pi)
+    hi_canon = np.minimum(hi, np.pi)
+    max_tries = max(attempts, 12 * num_ik)
+    for t_i in range(max_tries):
+        if len(sols) >= num_ik:
+            break
+        x_init = seeds[t_i] if t_i < len(seeds) else ik_rng.uniform(lo_canon, hi_canon)
+        fit = least_squares(
+            evaluate,
+            np.clip(x_init, lo + 1e-9, hi - 1e-9),
+            jac=lambda x: evaluate(x, True),
+            bounds=(lo, hi),
+            max_nfev=140,
+            gtol=1e-9,
+            ftol=1e-9,
+            xtol=1e-9,
+        )
+        if np.max(np.abs(fit.fun)) > 1e-6:
+            continue
+        # Canonicalize wrapped revolute coordinates into [-pi, pi] when feasible before dedup
+        x_cand = fit.x.copy()
+        for loc in range(len(indices)):
+            if float(hi[loc] - lo[loc]) > 2.0 * np.pi + 1e-3:
+                c = ((float(x_cand[loc]) + np.pi) % (2.0 * np.pi)) - np.pi
+                if lo[loc] <= c <= hi[loc]:
+                    x_cand[loc] = c
+        # Deduplicate modulo 2*pi during branch search so distinct IK families are found
+        if any(
+            float(np.max(np.abs(((x_cand - sx + np.pi) % (2.0 * np.pi)) - np.pi))) < min_dist
+            for sx in sol_xs
+        ):
+            continue
+        evaluate(x_cand)
+        if not _collisions(work, exclusions):
+            sols.append(work.getJointState().copy())
+            sol_xs.append(x_cand.copy())
+
+    sols = _expand_wrapped_iks(sols, lo, hi, indices)
+    C.setJointState(q0)
+    return sols
+
+
+def _combine_arm_ik_sets(
+    C,
+    base_q,
+    arm_indices_list,
+    arm_sols_list,
+    *,
+    num_ik: int,
+    exclusions=(),
+):
+    """Combine independent per-arm IK sets into collision-free multi-arm states."""
+    if num_ik <= 1 or all(len(s) <= 1 for s in arm_sols_list):
+        return [base_q.copy()]
+    import itertools
+
+    work = ry.Config()
+    work.addConfigurationCopy(C)
+    out = [base_q.copy()]
+    # Order Cartesian products by tuple sum so low-index (near-witness) branches come first
+    combos = list(itertools.product(*(range(len(s)) for s in arm_sols_list)))
+    combos.sort(key=lambda t: (sum(t), t))
+    for idxs in combos:
+        if all(k == 0 for k in idxs):
+            continue
+        if len(out) >= num_ik:
+            break
+        q = base_q.copy()
+        for a_idx, k, s_list in zip(arm_indices_list, idxs, arm_sols_list):
+            q[a_idx] = s_list[k][a_idx]
+        work.setJointState(q)
+        if not _collisions(work, exclusions):
+            out.append(q)
+    C.setJointState(base_q)
+    return out
+
+
 def _relative_grasp(C, first, second, epsilon=1e-3):
     """Fix position and two frame axes; the remaining axis follows by orthogonality."""
     frames = [first, second]
@@ -159,35 +374,43 @@ def _panel_standoffs(C, obj):
         ).setRelativePosition([x, y, 0.0474]).setColor([0.38, 0.40, 0.43]).setContact(1)
 
 
-def _single_transfer(C, operation, previous, robots, grippers, indices, rng):
+def _single_transfer(C, operation, previous, robots, grippers, indices, rng, *, num_ik=1):
     """An ordinary single-arm task; other arms are not fixed by its goal."""
     obj, arm, destination, grasp_height = operation
     offset = np.array([0.0, 0.0, grasp_height])
-    pick = _solve_pose(
+    pick_set = _solve_pose_ik_set(
         C,
         [(grippers[arm], _down_pose(C.getFrame(obj).getPosition() + offset))],
         previous,
         rng,
         indices[arm],
+        num_ik=num_ik,
     )
+    pick = pick_set[0]
     tasks = [
         Task(
             "pick_" + obj,
             [robots[arm]],
-            SingleGoal(pick[indices[arm]].copy()),
+            _make_goal([q[indices[arm]].copy() for q in pick_set]),
             "pick",
             frames=[grippers[arm], obj],
         )
     ]
     C = _reparent(C, obj, grippers[arm])
-    place = _solve_pose(
-        C, [(grippers[arm], _down_pose(destination + offset))], pick, rng, indices[arm]
+    place_set = _solve_pose_ik_set(
+        C,
+        [(grippers[arm], _down_pose(destination + offset))],
+        pick,
+        rng,
+        indices[arm],
+        num_ik=num_ik,
     )
+    place = place_set[0]
     tasks.append(
         Task(
             "place_" + obj,
             [robots[arm]],
-            SingleGoal(place[indices[arm]].copy()),
+            _make_goal([q[indices[arm]].copy() for q in place_set]),
             "place",
             frames=["table", obj],
         )
@@ -359,7 +582,16 @@ class UR5Cabinet(SequenceMixin, rai_env):
         _finish(self)
 
 
-@register("rai.ur5_cabinet_stocking")
+@register(
+    [
+        ("rai.ur5_cabinet_stocking", {}),
+        ("rai.ur5_cabinet_stocking_multi_ik", {"num_ik": 6}),
+        (
+            "rai.ur5_cabinet_stocking_multi_ik_wrap",
+            {"num_ik": 6, "wide_limits": True},
+        ),
+    ]
+)
 class UR5CabinetStocking(SequenceMixin, rai_env):
     """Open a cabinet, store objects on its shelf, and close the door again.
 
@@ -369,13 +601,23 @@ class UR5CabinetStocking(SequenceMixin, rai_env):
     is held fixed by an affine equality.
     """
 
-    def __init__(self, num_objects=2, opening_degrees=65.0, keyframe_seed=31, skip_ik=False):
+    def __init__(
+        self,
+        num_objects=2,
+        opening_degrees=65.0,
+        keyframe_seed=31,
+        num_ik=1,
+        wide_limits=True,
+        skip_ik=False,
+    ):
         if num_objects not in (1, 2):
             raise ValueError("num_objects must be 1 or 2")
         C, home_a1, hinge, handle_closed_a1, opened_a1, closure, exclusions = (
             _build_cabinet_scene(opening_degrees, keyframe_seed, skip_ik=skip_ik)
         )
         gripper = _arm(C, 2, [0.68, -0.20, 0.90], [0, 0, 0, 1])
+        if wide_limits:
+            _widen_ur5_revolute_limits(C, "a2")
         _box(
             C,
             "stocking_pedestal",
@@ -470,7 +712,7 @@ class UR5CabinetStocking(SequenceMixin, rai_env):
         for i in range(num_objects):
             obj = f"obj_shelf_{i}"
             C.setJointState(previous)
-            pick = _solve_pose(
+            pick_set = _solve_pose_ik_set(
                 C,
                 [
                     (
@@ -481,42 +723,77 @@ class UR5CabinetStocking(SequenceMixin, rai_env):
                 previous,
                 rng,
                 a2_indices,
+                num_ik=num_ik,
                 exclusions=exclusions,
             )
+            pick = pick_set[0]
             tasks.append(
                 Task(
                     f"pick_{obj}",
                     ["a2"],
-                    SingleGoal(pick[a2_indices].copy()),
+                    _make_goal([q[a2_indices].copy() for q in pick_set]),
                     "pick",
                     frames=[gripper, obj],
                 )
             )
             C = _reparent(C, obj, gripper)
             target = np.array([0.06 + 0.11 * i, 0.405, 0.9127])
-            # Choose a shelf goal on a branch that can withdraw through the opening.
-            place = _solve_pose(
+            # Choose shelf goal(s) on branches that can withdraw through the opening.
+            outer_set = _solve_pose_ik_set(
                 C,
                 [(gripper, np.r_[target + [0, -0.28, 0], orientation])],
                 retreat if shelf_pose is None else shelf_pose,
                 rng,
                 a2_indices,
+                num_ik=num_ik,
                 exclusions=exclusions,
             )
-            for offset in np.linspace(-0.28, -0.065, 6)[1:]:
-                place = _solve_pose(
-                    C,
-                    [(gripper, np.r_[target + [0, offset, 0], orientation])],
-                    place,
-                    rng,
-                    a2_indices,
-                    exclusions=exclusions,
-                )
+            place_set = []
+            for b_i, q_branch in enumerate(outer_set):
+                q_cur = q_branch.copy()
+                ok_branch = True
+                b_rng = rng if b_i == 0 else np.random.default_rng(keyframe_seed + 1000 + 31 * i + b_i)
+                for offset in np.linspace(-0.28, -0.065, 6)[1:]:
+                    try:
+                        q_cur = _solve_pose(
+                            C,
+                            [(gripper, np.r_[target + [0, offset, 0], orientation])],
+                            q_cur,
+                            b_rng,
+                            a2_indices,
+                            attempts=40 if b_i == 0 else 8,
+                            exclusions=exclusions,
+                        )
+                    except RuntimeError:
+                        if b_i == 0:
+                            raise
+                        ok_branch = False
+                        break
+                if ok_branch:
+                    if not any(
+                        float(
+                            np.max(
+                                np.abs(
+                                    ((q_cur[a2_indices] - p[a2_indices] + np.pi) % (2.0 * np.pi))
+                                    - np.pi
+                                )
+                            )
+                        )
+                        < 0.35
+                        for p in place_set
+                    ):
+                        place_set.append(q_cur.copy())
+            if wide_limits and num_ik > 1:
+                C.getJointState()
+                lo_a2, hi_a2 = C.getJointLimits()[:, a2_indices]
+                place_set = _expand_wrapped_iks(place_set, lo_a2, hi_a2, a2_indices)
+            place = place_set[0]
+            C.setJointState(place)
             tasks.append(
                 Task(
                     f"store_{obj}",
                     ["a2"],
-                    SingleGoal(place[a2_indices].copy()),
+                    _make_goal([q[a2_indices].copy() for q in place_set]),
                     "place",
                     frames=["storage_shelf", obj],
                 )
@@ -559,7 +836,9 @@ class UR5CabinetStocking(SequenceMixin, rai_env):
 @register(
     [
         ("rai.ur5_three_arm_panel", {}),
+        ("rai.ur5_three_arm_panel_multi_ik", {"num_ik": 6}),
         ("rai.ur5_three_arm_assembly", {"num_panels": 3, "mixed_tasks": True}),
+        ("rai.ur5_three_arm_assembly_multi_ik", {"num_panels": 3, "mixed_tasks": True, "num_ik": 6}),
         ("rai.ur5_three_arm_carry", {"num_panels": 3, "three_arm_place": True}),
         (
             "rai.ur5_three_arm_assembly_carry",
@@ -583,6 +862,7 @@ class UR5ThreeArmPanel(SequenceMixin, rai_env):
         keyframe_seed=31,
         mixed_tasks=False,
         three_arm_place=False,
+        num_ik=1,
         skip_ik=False,
     ):
         if num_panels not in (1, 2, 3):
@@ -700,22 +980,44 @@ class UR5ThreeArmPanel(SequenceMixin, rai_env):
                 np.concatenate([indices[a] for a in arms]),
             )
 
+        def solve_set(center, arms, q):
+            base_q = solve(center, arms, q)
+            if num_ik <= 1:
+                return [base_q]
+            per_arm_k = min(4, num_ik) if len(arms) > 1 else num_ik
+            arm_sets = [
+                _solve_pose_ik_set(
+                    C,
+                    targets(center, [a]),
+                    base_q,
+                    rng,
+                    indices[a],
+                    num_ik=per_arm_k,
+                )
+                for a in arms
+            ]
+            return _combine_arm_ik_sets(
+                C, base_q, [indices[a] for a in arms], arm_sets, num_ik=num_ik
+            )
+
         for op in preparation:
             C, new_tasks, previous = _single_transfer(
-                C, op, previous, robots, grippers, indices, rng
+                C, op, previous, robots, grippers, indices, rng, num_ik=num_ik
             )
             tasks.extend(new_tasks)
         station_lift = station_join = None
+        station_join_set = None
         for i in range(num_panels):
             obj = f"obj_panel_{i}"
             previous = previous.copy() if station_lift is None else station_lift.copy()
             previous[indices[2]] = home[indices[2]]
-            pick = solve(C.getFrame(obj).getPosition(), [0, 1], previous)
+            pick_set = solve_set(C.getFrame(obj).getPosition(), [0, 1], previous)
+            pick = pick_set[0]
             tasks.append(
                 Task(
                     f"pick_{obj}",
                     ["a1", "a2"],
-                    SingleGoal(pick[ab_idx].copy()),
+                    _make_goal([q[ab_idx].copy() for q in pick_set]),
                     "pick",
                     frames=[grippers[0], obj],
                 )
@@ -734,42 +1036,73 @@ class UR5ThreeArmPanel(SequenceMixin, rai_env):
             if _collisions(C):
                 raise RuntimeError("Panel lift station collides")
             station_lift = lifted.copy()
-            joined = (
-                solve([0, 0, 1.02], [2], lifted)
-                if station_join is None
-                else station_join.copy()
-            )
-            C.setJointState(joined)
-            if _collisions(C):
-                raise RuntimeError("Panel join station collides")
-            station_join = joined.copy()
+            if station_join is None:
+                joined = solve([0, 0, 1.02], [2], lifted)
+                C.setJointState(joined)
+                if _collisions(C):
+                    raise RuntimeError("Panel join station collides")
+                station_join = joined.copy()
+                if num_ik > 1:
+                    per_arm_k = min(3, num_ik)
+                    arm_sets = [
+                        _solve_pose_ik_set(
+                            C, targets([0, 0, 1.02], [a]), joined, rng, indices[a], num_ik=per_arm_k
+                        )
+                        for a in (0, 1, 2)
+                    ]
+                    station_join_set = _combine_arm_ik_sets(
+                        C, joined, [indices[0], indices[1], indices[2]], arm_sets, num_ik=num_ik
+                    )
+                else:
+                    station_join_set = [joined.copy()]
+            else:
+                joined = station_join.copy()
+                C.setJointState(joined)
+                if _collisions(C):
+                    raise RuntimeError("Panel join station collides")
+                if num_ik > 1:
+                    # Filter cached station_join_set for collisions against current table stack
+                    valid_js = [joined.copy()]
+                    for qj in station_join_set[1:]:
+                        C.setJointState(qj)
+                        if not _collisions(C):
+                            valid_js.append(qj.copy())
+                    C.setJointState(joined)
+                    station_join_set = valid_js
             tasks.append(
-                Task(f"join_{obj}", robots, SingleGoal(joined), constraints=[*ab, tilt])
+                Task(
+                    f"join_{obj}",
+                    robots,
+                    _make_goal([q.copy() for q in station_join_set]),
+                    constraints=[*ab, tilt],
+                )
             )
             bc = _relative_grasp(C, grippers[1], grippers[2])
             if three_arm_place:
-                place = solve(
+                place_set = solve_set(
                     [0, 0, 0.7204 + (0.08 if mixed_tasks else 0.0) + i * 0.095],
                     [0, 1, 2],
                     joined,
                 )
+                place = place_set[0]
                 tasks.append(
                     Task(
                         f"place_{obj}",
                         robots,
-                        SingleGoal(place),
+                        _make_goal([q.copy() for q in place_set]),
                         "place",
                         frames=["table", obj],
                         constraints=[*ab, *bc, tilt],
                     )
                 )
             else:
-                carried = solve([0, 0.08, 1.08], [0, 1, 2], joined)
+                carried_set = solve_set([0, 0.08, 1.08], [0, 1, 2], joined)
+                carried = carried_set[0]
                 tasks.append(
                     Task(
                         f"carry_three_{obj}",
                         robots,
-                        SingleGoal(carried),
+                        _make_goal([q.copy() for q in carried_set]),
                         "pick",
                         frames=[grippers[1], obj],
                         constraints=[*ab, *bc, tilt],
@@ -778,16 +1111,17 @@ class UR5ThreeArmPanel(SequenceMixin, rai_env):
                 C = _reparent(C, obj, grippers[1])
                 standby = carried.copy()
                 standby[indices[0]] = home[indices[0]]
-                place = solve(
+                place_set = solve_set(
                     [0, 0, 0.7204 + (0.08 if mixed_tasks else 0.0) + i * 0.095],
                     [1, 2],
                     standby,
                 )
+                place = place_set[0]
                 tasks.append(
                     Task(
                         f"place_{obj}",
                         ["a2", "a3"],
-                        SingleGoal(place[bc_idx].copy()),
+                        _make_goal([q[bc_idx].copy() for q in place_set]),
                         "place",
                         frames=["table", obj],
                         constraints=[*bc, tilt],
@@ -797,7 +1131,7 @@ class UR5ThreeArmPanel(SequenceMixin, rai_env):
             previous = place
         for op in finishing:
             C, new_tasks, previous = _single_transfer(
-                C, op, previous, robots, grippers, indices, rng
+                C, op, previous, robots, grippers, indices, rng, num_ik=num_ik
             )
             tasks.extend(new_tasks)
         C.setJointState(home)
@@ -835,8 +1169,16 @@ def _sorting_tray(C, name, center, size, rim_height, color):
             {"upright": True, "num_pairs": 4, "sorting": True},
         ),
         (
+            "rai.carrier_sorting_upright_multi_ik",
+            {"upright": True, "num_pairs": 4, "sorting": True, "num_ik": 6},
+        ),
+        (
             "rai.carrier_sorting_tilt",
             {"upright": False, "num_pairs": 4, "sorting": True},
+        ),
+        (
+            "rai.carrier_sorting_tilt_multi_ik",
+            {"upright": False, "num_pairs": 4, "sorting": True, "num_ik": 6},
         ),
     ]
 )
@@ -859,6 +1201,7 @@ class CarrierTwoObjects(SequenceMixin, rai_env):
         keyframe_seed=31,
         sorting=False,
         sharp_boxes=False,
+        num_ik=1,
         skip_ik=False,
     ):
         from .builders import make_carrier_openarm_scene, shared_carrier_matrix
@@ -1004,6 +1347,64 @@ class CarrierTwoObjects(SequenceMixin, rai_env):
                     return result
             raise RuntimeError("No collision-free two-object carrier keyframe")
 
+        def solve_carrier_set(positions, base_q, active_arm_idx):
+            """Generate up to ``num_ik`` diverse collision-free carrier+arm IKs around ``base_q``."""
+            sols = [base_q[active_arm_idx].copy()]
+            if num_ik <= 1:
+                return sols
+            physical = _copy_scene(C)
+            physical.getFrame("a2_mount").unLink()
+            physical.getFrame("a2_mount").setParent(physical.getFrame("a1_body"), True)
+            duplicates = {n: "a1_" + n[3:] for n in names if n.startswith("a2_ur_")}
+            physical.selectJoints([n for n in names if n not in duplicates])
+            reduced = list(physical.getJointNames())
+            selected = [names.index(n) for n in reduced]
+            lifted = [reduced.index(duplicates.get(n, n)) for n in names]
+            physical.getJointState()
+            lo, hi = physical.getJointLimits()
+            target_frames = []
+            for i, (gripper, pos) in enumerate(zip(grippers, positions)):
+                tname = f"carrier_target_set_{i}"
+                tf = physical.addFrame(tname)
+                tf.setPosition(pos).setQuaternion([0.0, 1.0, 0.0, 0.0])
+                target_frames.append((gripper, tname))
+
+            def evaluate(x, jac=False):
+                physical.setJointState(x)
+                vals = [physical.eval(ry.FS.poseDiff, pair) for pair in target_frames]
+                if jac:
+                    return np.vstack([J for _, J in vals])
+                return np.concatenate([y for y, _ in vals])
+
+            ik_rng = np.random.default_rng(int(np.sum(np.abs(base_q) * 1e6)) % (2**31 - 1) + 17)
+            for attempt in range(max(12, 3 * num_ik)):
+                if len(sols) >= num_ik:
+                    break
+                sig = 0.45 if attempt < num_ik else 0.9
+                proposal = base_q[selected] + ik_rng.normal(0.0, sig, len(selected))
+                proposal = np.clip(proposal, lo + 1e-9, hi - 1e-9)
+                fit = least_squares(
+                    evaluate,
+                    proposal,
+                    jac=lambda x: evaluate(x, True),
+                    bounds=(lo, hi),
+                    max_nfev=70,
+                    gtol=1e-8,
+                    ftol=1e-8,
+                    xtol=1e-8,
+                )
+                if np.max(np.abs(fit.fun)) > 1e-6:
+                    continue
+                cand = fit.x[lifted].copy()
+                part = cand[active_arm_idx]
+                if any(float(np.max(np.abs(part - s))) < 0.35 for s in sols):
+                    continue
+                C.setJointState(cand)
+                if not _collisions(C):
+                    sols.append(part.copy())
+            C.setJointState(base_q)
+            return sols
+
         def continue_ik(positions, q):
             """Follow nearby Cartesian targets to keep the chosen grasp branch."""
             C.setJointState(q)
@@ -1049,10 +1450,12 @@ class CarrierTwoObjects(SequenceMixin, rai_env):
             # Solve witness full states (keeping any held object upright), then
             # pin only the working arm+carrier chain in each task goal.
             pick_left = solve([grasp[0], ready[1]], previous)
+            pick_left_set = solve_carrier_set([grasp[0], ready[1]], pick_left, indices[0])
             C = _reparent(C, objects[0], grippers[0])
             left = constraint(objects[0])
 
             pick_right = solve([ready[0], grasp[1]], pick_left)
+            pick_right_set = solve_carrier_set([ready[0], grasp[1]], pick_right, indices[1])
             C = _reparent(C, objects[1], grippers[1])
             right = constraint(objects[1])
 
@@ -1070,11 +1473,13 @@ class CarrierTwoObjects(SequenceMixin, rai_env):
             place_left = (continue_ik if sorting else solve)(
                 [destinations[0], raised[1]], carried
             )
+            place_left_set = solve_carrier_set([destinations[0], raised[1]], place_left, indices[0])
             C = _reparent(C, objects[0], "orange_tray" if sorting else "table")
 
             place_right = (continue_ik if sorting else solve)(
                 [raised[0], destinations[1]], place_left
             )
+            place_right_set = solve_carrier_set([raised[0], destinations[1]], place_right, indices[1])
             C = _reparent(C, objects[1], "blue_tray" if sorting else "table")
             previous = place_right
 
@@ -1083,21 +1488,21 @@ class CarrierTwoObjects(SequenceMixin, rai_env):
                     Task(
                         f"pick_{objects[0]}",
                         ["a1"],
-                        SingleGoal(pick_left[indices[0]].copy()),
+                        _make_goal(pick_left_set),
                         "pick",
                         frames=[grippers[0], objects[0]],
                     ),
                     Task(
                         f"pick_{objects[1]}",
                         ["a2"],
-                        SingleGoal(pick_right[indices[1]].copy()),
+                        _make_goal(pick_right_set),
                         "pick",
                         frames=[grippers[1], objects[1]],
                     ),
                     Task(
                         f"place_{objects[0]}",
                         ["a1"],
-                        SingleGoal(place_left[indices[0]].copy()),
+                        _make_goal(place_left_set),
                         "place",
                         frames=["orange_tray" if sorting else "table", objects[0]],
                         constraints=[left],
@@ -1105,7 +1510,7 @@ class CarrierTwoObjects(SequenceMixin, rai_env):
                     Task(
                         f"place_{objects[1]}",
                         ["a2"],
-                        SingleGoal(place_right[indices[1]].copy()),
+                        _make_goal(place_right_set),
                         "place",
                         frames=["blue_tray" if sorting else "table", objects[1]],
                         constraints=[right],
@@ -1146,7 +1551,9 @@ class CarrierTwoObjects(SequenceMixin, rai_env):
 @register(
     [
         ("rai.ur5_panel_processing", {}),
+        ("rai.ur5_panel_processing_multi_ik", {"num_ik": 6}),
         ("rai.ur5_panel_processing_batch", {"num_panels": 4, "batch": True}),
+        ("rai.ur5_panel_processing_batch_multi_ik", {"num_panels": 4, "batch": True, "num_ik": 6}),
     ]
 )
 class UR5PanelProcessing(SequenceMixin, rai_env):
@@ -1166,6 +1573,7 @@ class UR5PanelProcessing(SequenceMixin, rai_env):
         keyframe_seed=31,
         batch=False,
         grasp_yaw=None,
+        num_ik=1,
         skip_ik=False,
     ):
         if num_panels not in (1, 2, 3, 4):
@@ -1257,18 +1665,20 @@ class UR5PanelProcessing(SequenceMixin, rai_env):
                     rng,
                     indices[0],
                 )
-            pick = _solve_pose(
+            pick_set = _solve_pose_ik_set(
                 C,
                 [(grippers[0], tool_pose(source + grip_offset))],
                 pick_seed,
                 rng,
                 indices[0],
+                num_ik=num_ik,
             )
+            pick = pick_set[0]
             tasks.append(
                 Task(
                     f"pick_{obj}",
                     ["a1"],
-                    SingleGoal(pick[indices[0]].copy()),
+                    _make_goal([q[indices[0]].copy() for q in pick_set]),
                     "pick",
                     frames=[grippers[0], obj],
                 )
@@ -1277,27 +1687,26 @@ class UR5PanelProcessing(SequenceMixin, rai_env):
             tilt = FrameAxisConeConstraint(
                 obj, "z", [0, 0, 1], np.deg2rad(max_tilt_degrees)
             )
-            lifted = _solve_pose(
+            lifted_set = _solve_pose_ik_set(
                 C,
                 [(grippers[0], tool_pose(center + grip_offset))],
                 pick if station_lifted is None else station_lifted,
                 rng,
                 indices[0],
+                num_ik=min(4, num_ik) if num_ik > 1 else 1,
             )
+            lifted = lifted_set[0]
             station_lifted = lifted.copy()
-            start = _solve_pose(
+            start_a2_set = _solve_pose_ik_set(
                 C,
                 [("scanner_tip", tool_pose(center + [0.18, 0, 0.045]))],
                 lifted if station_start is None else station_start,
                 rng,
                 indices[1],
+                num_ik=min(4, num_ik) if num_ik > 1 else 1,
             )
+            start = start_a2_set[0]
             station_start = start.copy()
-            tasks.append(
-                Task(
-                    f"approach_seam_{i}", robots, SingleGoal(start), constraints=[tilt]
-                )
-            )
             position = RelativeAffineTaskSpaceEqualityConstraint(
                 [obj, "scanner_tip"],
                 np.eye(7)[[1, 2]],
@@ -1321,29 +1730,80 @@ class UR5PanelProcessing(SequenceMixin, rai_env):
                 indices[1],
             )
             station_end = end.copy()
+            if num_ik <= 1:
+                start_set = [start.copy()]
+                end_set = [end.copy()]
+            else:
+                # Only keep (approach_seam, process_seam) branch pairs that connect continuously
+                # along the seam without colliding or flipping IK branches mid-seam.
+                cand_starts = _combine_arm_ik_sets(
+                    C,
+                    start,
+                    [indices[0], indices[1]],
+                    [lifted_set, start_a2_set],
+                    num_ik=num_ik,
+                )
+                start_set = [start.copy()]
+                end_set = [end.copy()]
+                seam_xs = np.linspace(0.18, -0.08, 6)[1:]
+                for b_i, q_s in enumerate(cand_starts[1:], start=1):
+                    q_cur = q_s.copy()
+                    ok_seam = True
+                    b_rng = np.random.default_rng(keyframe_seed + 5000 + 37 * i + b_i)
+                    for sx in seam_xs:
+                        try:
+                            q_nxt = _solve_pose(
+                                C,
+                                [("scanner_tip", tool_pose(center + [sx, 0, 0.045]))],
+                                q_cur,
+                                b_rng,
+                                indices[1],
+                                attempts=1,
+                            )
+                        except RuntimeError:
+                            ok_seam = False
+                            break
+                        if float(np.linalg.norm(q_nxt[indices[1]] - q_cur[indices[1]])) > 0.6:
+                            ok_seam = False
+                            break
+                        q_cur = q_nxt
+                    if ok_seam:
+                        start_set.append(q_s.copy())
+                        end_set.append(q_cur.copy())
+                C.setJointState(end)
+            tasks.append(
+                Task(
+                    f"approach_seam_{i}",
+                    robots,
+                    _make_goal([q.copy() for q in start_set]),
+                    constraints=[tilt],
+                )
+            )
             tasks.append(
                 Task(
                     f"process_seam_{i}",
                     robots,
-                    SingleGoal(end),
+                    _make_goal([q.copy() for q in end_set]),
                     constraints=[tilt, position, normal, segment],
                 )
             )
             place_seed = end.copy() if batch else pick.copy()
             place_seed[indices[1]] = home[indices[1]]
             destination = np.array([0, 0.32, 0.7202 + 0.095 * i]) if batch else source
-            place = _solve_pose(
+            place_set = _solve_pose_ik_set(
                 C,
                 [(grippers[0], tool_pose(destination + grip_offset))],
                 place_seed,
                 rng,
                 indices[0],
+                num_ik=num_ik,
             )
+            place = place_set[0]
             tasks.append(
                 Task(
                     f"place_{obj}",
                     ["a1"],
-                    SingleGoal(place[indices[0]].copy()),
+                    _make_goal([q[indices[0]].copy() for q in place_set]),
                     "place",
                     frames=["table", obj],
                     constraints=[tilt],

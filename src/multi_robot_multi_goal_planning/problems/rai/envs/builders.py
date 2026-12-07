@@ -7347,7 +7347,7 @@ def make_husky_single_arm_box_stacking_env(skip_ik: bool = False):
 
     return C, [k1, k2, k3, k4]
 
-def make_husky_bimanual_box_stacking_env(skip_ik: bool = False):
+def make_husky_bimanual_box_stacking_env(skip_ik: bool = False, num_ik: int = 1):
     C = make_husky_base_config()
     floor = C.getFrame("table")
 
@@ -7567,7 +7567,117 @@ def make_husky_bimanual_box_stacking_env(skip_ik: bool = False):
     k3 = compute_rearrangment("obj2", "goal2")
     k4 = compute_rearrangment("obj3", "goal3")
 
-    return C, [k1, k2, k3, k4]
+    if num_ik <= 1:
+        return C, [k1, k2, k3, k4]
+
+    from scipy.optimize import least_squares
+
+    # Canonical elbow-up, non-flipped arm seeds (matching clean pick_1/place_1 posture)
+    canonical_a1_seeds = [
+        np.array([0.60, -0.75, 1.75, -0.35, 0.25, 1.00]),
+        np.array([0.75, -0.65, 1.25, -1.45, -1.15, 1.00]),
+    ]
+    canonical_a2_seeds = [
+        np.array([1.35, -0.05, 1.15, -1.45, -2.05, 0.90]),
+        np.array([1.35, 0.05, 1.10, -1.55, -2.10, 1.00]),
+    ]
+
+    def expand_bimanual_ik_set(box_idx: int, is_place: bool, witness_q: np.ndarray):
+        """Generate up to ``num_ik`` collision-free (base, a1, a2) goals with identical EE poses."""
+        c_tmp = ry.Config()
+        c_tmp.addConfigurationCopy(C)
+        for bi, frame_name in enumerate(boxes):
+            if bi < box_idx or (bi == box_idx and is_place):
+                pos = c_tmp.getFrame("goal" + frame_name[3:]).getPosition()
+                c_tmp.getFrame(frame_name).setPosition(pos)
+        c_tmp.setJointState(witness_q)
+        lo, hi = c_tmp.getJointLimits()
+        p1_target = c_tmp.getFrame("a1_ur_ee_marker").getPose().copy()
+        p2_target = c_tmp.getFrame("a2_ur_ee_marker").getPose().copy()
+        box_pos = c_tmp.getFrame(boxes[box_idx]).getPosition().copy()
+
+        t1 = c_tmp.addFrame("_ik_t1")
+        t1.setPosition(p1_target[:3]).setQuaternion(p1_target[3:])
+        t2 = c_tmp.addFrame("_ik_t2")
+        t2.setPosition(p2_target[:3]).setQuaternion(p2_target[3:])
+
+        a1_idx = np.arange(3, 9)
+        a2_idx = np.arange(12, 18)
+
+        def solve_arm(q_base_full, arm_idx, ee_name, tgt_name, seeds):
+            lo_a, hi_a = lo[arm_idx], hi[arm_idx]
+
+            def eval_arm(x, jac=False):
+                q = q_base_full.copy()
+                q[arm_idx] = x
+                c_tmp.setJointState(q)
+                y, J = c_tmp.eval(ry.FS.poseDiff, [ee_name, tgt_name])
+                return J[:, arm_idx] if jac else y
+
+            for s in seeds:
+                x0 = np.clip(s, lo_a + 1e-6, hi_a - 1e-6)
+                fit = least_squares(
+                    eval_arm,
+                    x0,
+                    jac=lambda x: eval_arm(x, True),
+                    bounds=(lo_a, hi_a),
+                    max_nfev=90,
+                    gtol=1e-8,
+                    ftol=1e-8,
+                    xtol=1e-8,
+                )
+                if np.max(np.abs(fit.fun)) < 1e-5:
+                    return fit.x.copy()
+            return None
+
+        # Candidate base poses standing around the box at natural Husky reach (~0.95-1.15m)
+        # approaching from headings that face the box from the -X/-Y/+Y sides cleanly.
+        cand_bases = []
+        for theta in (0.0, 0.55, 1.05, -0.45, 1.50, -0.95, 0.25, 0.80, -0.20, 1.25):
+            for dist in (1.02, 0.88, 1.15):
+                bx = float(box_pos[0] - dist * np.cos(theta))
+                by = float(box_pos[1] - dist * np.sin(theta))
+                if -2.8 <= bx <= 2.8 and -2.8 <= by <= 2.8:
+                    cand_bases.append(np.array([bx, by, theta], dtype=float))
+
+        # Also include witness base pose with canonical (non-flipped) arm posture!
+        cand_bases.insert(0, witness_q[:3].copy())
+
+        sols = [witness_q.copy()]
+        for bpose in cand_bases:
+            if len(sols) >= num_ik:
+                break
+            q_try = witness_q.copy()
+            q_try[:3] = bpose
+            q_try[9:12] = bpose
+            x1 = solve_arm(
+                q_try, a1_idx, "a1_ur_ee_marker", "_ik_t1", canonical_a1_seeds + [witness_q[3:9]]
+            )
+            if x1 is None:
+                continue
+            q_try[a1_idx] = x1
+            x2 = solve_arm(
+                q_try, a2_idx, "a2_ur_ee_marker", "_ik_t2", canonical_a2_seeds + [witness_q[12:18]]
+            )
+            if x2 is None:
+                continue
+            q_try[a2_idx] = x2
+            if any(float(np.linalg.norm(q_try - s)) < 0.45 for s in sols):
+                continue
+            c_tmp.setJointState(q_try)
+            c_tmp.computeCollisions()
+            if any(d < -0.008 for _, _, d in c_tmp.getCollisions()):
+                continue
+            sols.append(q_try.copy())
+        return sols
+
+    expanded = []
+    for bi, ki in enumerate((k1, k2, k3, k4)):
+        pick_set = expand_bimanual_ik_set(bi, False, ki[0])
+        place_set = expand_bimanual_ik_set(bi, True, ki[1])
+        expanded.append((pick_set, place_set))
+
+    return C, expanded
 
 def make_box_pile_env(
     num_boxes=6,
@@ -9903,7 +10013,9 @@ def solve_carrier_sorting_keyframes(C, gripper, target, initial, *, count=8,
                        f'keyframes for {gripper} at {target}')
 
 
-def make_ur5_mixed_assembly_env(num_layers=2, seed=31, obstacles=False, skip_ik: bool = False):
+def make_ur5_mixed_assembly_env(
+    num_layers=2, seed=31, obstacles=False, skip_ik: bool = False, num_ik: int = 1
+):
     """Two table-mounted UR5s assemble supports individually and beams together."""
     from scipy.optimize import least_squares
     if num_layers not in (1, 2):
@@ -9980,16 +10092,100 @@ def make_ur5_mixed_assembly_env(num_layers=2, seed=31, obstacles=False, skip_ik:
                 return C.getJointState().copy()
         raise RuntimeError(f'No IK for {op["object"]} at {center}; residual {np.linalg.norm(fit.fun)}; collisions {bad}')
 
+    def solve_set(center, op, initial):
+        q0 = solve(center, op, initial)
+        if num_ik <= 1:
+            return [q0]
+        import itertools
+
+        ik_rng = np.random.default_rng(int(np.sum(np.abs(q0) * 1e6)) % (2**31 - 1) + 17)
+        k_arm = min(4, num_ik) if len(op['arms']) > 1 else num_ik
+        arm_sets = []
+        arm_indices = []
+        for arm, offset in zip(op['arms'], op['offsets']):
+            a_names = [name for name in C.getJointNames() if name.startswith(f'a{arm}_')]
+            a_idx = [i for i, name in enumerate(C.getJointNames()) if name in a_names]
+            arm_indices.append(a_idx)
+            targets[arm - 1].setPosition(np.asarray(center) + offset).setQuaternion([0, 1, 0, 0])
+            a_bounds = (lower[a_idx], upper[a_idx])
+
+            def a_res(q, _arm=arm, _names=a_names):
+                C.setJointState(q, _names)
+                return C.eval(ry.FS.poseDiff, [f'a{_arm}_ur_gripper_center', targets[_arm - 1].name])[0]
+
+            def a_jac(q, _arm=arm, _names=a_names, _idx=a_idx):
+                C.setJointState(q, _names)
+                return C.eval(ry.FS.poseDiff, [f'a{_arm}_ur_gripper_center', targets[_arm - 1].name])[1][:, _idx]
+
+            C.setJointState(q0)
+            x0 = q0[a_idx].copy()
+            sols_a = [x0]
+            flips = []
+            if len(a_idx) == 6:
+                for mask in (
+                    (0.0, 0.0, -2.0 * x0[2], 0.0, 0.0, 0.0),
+                    (np.pi, -np.pi - 2.0 * x0[1], -2.0 * x0[2], 0.0, 0.0, 0.0),
+                    (0.0, 0.0, 0.0, np.pi, -2.0 * x0[4], np.pi),
+                    (0.0, 0.0, -2.0 * x0[2], np.pi, -2.0 * x0[4], np.pi),
+                ):
+                    cand = (x0 + np.asarray(mask) + np.pi) % (2.0 * np.pi) - np.pi
+                    flips.append(np.clip(cand, a_bounds[0] + 1e-8, a_bounds[1] - 1e-8))
+            for att in range(max(36, 10 * k_arm)):
+                if len(sols_a) >= k_arm:
+                    break
+                C.setJointState(q0)
+                q_try = flips[att] if att < len(flips) else ik_rng.uniform(*a_bounds)
+                fit = least_squares(
+                    a_res,
+                    np.clip(q_try, a_bounds[0] + 1e-8, a_bounds[1] - 1e-8),
+                    jac=a_jac,
+                    bounds=a_bounds,
+                    max_nfev=140,
+                    gtol=1e-9,
+                    ftol=1e-9,
+                    xtol=1e-9,
+                )
+                if np.linalg.norm(fit.fun) > 1e-6:
+                    continue
+                if any(float(np.max(np.abs(fit.x - s))) < 0.35 for s in sols_a):
+                    continue
+                C.setJointState(fit.x, a_names)
+                C.computeCollisions()
+                if not any(d < -1e-4 for _, _, d in C.getCollisions()):
+                    sols_a.append(fit.x.copy())
+            arm_sets.append(sols_a)
+
+        out = [q0.copy()]
+        combos = list(itertools.product(*(range(len(s)) for s in arm_sets)))
+        combos.sort(key=lambda t: (sum(t), t))
+        for idxs in combos:
+            if all(k == 0 for k in idxs):
+                continue
+            if len(out) >= num_ik:
+                break
+            q = q0.copy()
+            for a_idx, k, s_list in zip(arm_indices, idxs, arm_sets):
+                q[a_idx] = s_list[k]
+            C.setJointState(q)
+            C.computeCollisions()
+            if not any(d < -1e-4 for _, _, d in C.getCollisions()):
+                out.append(q)
+        C.setJointState(q0)
+        return out
+
     previous = home.copy()
     for op in operations:
         obj = C.getFrame(op['object'])
-        pick = solve(obj.getPosition(), op, previous)
+        pick_set = solve_set(obj.getPosition(), op, previous)
+        pick = pick_set[0]
         obj.unLink()
         obj.setParent(C.getFrame(f'a{op["arms"][0]}_ur_gripper_center'), True).setJoint(ry.JT.rigid)
-        place = solve(op['target'], op, pick)
+        place_set = solve_set(op['target'], op, pick)
+        place = place_set[0]
         obj.unLink()
         obj.setParent(C.getFrame('table'), True).setPosition(op['target']).setQuaternion([1, 0, 0, 0]).setJoint(ry.JT.rigid)
         op['pick'], op['place'] = pick, place
+        op['pick_set'], op['place_set'] = pick_set, place_set
         previous = place
     for name, pose in originals.items():
         C.getFrame(name).setPosition(pose[:3]).setQuaternion(pose[3:]).setJoint(ry.JT.rigid)
