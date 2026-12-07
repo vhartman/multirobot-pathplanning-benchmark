@@ -8,6 +8,8 @@ node_modules/
 # Ignore logs
 logs/
 *.log
+MUJOCO_LOG.TXT
+z.log.global
 
 # Ignore OS generated files
 .DS_Store

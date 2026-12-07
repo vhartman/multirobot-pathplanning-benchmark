@@ -36,4 +36,8 @@ allow-direct-references = true  # the comotion extra is a git reference
 packages = ["src/multi_robot_multi_goal_planning"]
 
 [tool.hatch.build]
-only-packages = true
+# These optional Drake conversion inputs are absolute symlinks, not runtime assets.
+exclude = [
+    "src/multi_robot_multi_goal_planning/assets/models/rai/kuka_drake/iiwa14_primitive_collision.urdf",
+    "src/multi_robot_multi_goal_planning/assets/models/rai/kuka_drake/wsg_50_mesh_collision.urdf",
+]
