@@ -6,12 +6,6 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
-from multi_robot_multi_goal_planning.problems.core.configuration import (
-    batch_config_cost,
-    _batch_config_cost_impl,
-)
-from multi_robot_multi_goal_planning.problems.planning_env import Mode
-
 try:
     import numba as _numba
     _HAS_NUMBA = True
@@ -345,6 +339,8 @@ from .rrt_skills_reactive import (
     ReactiveRoadmap,
     active_skill_tasks,
     frame_positions,
+    inactive_robot_slices,
+    inactive_step_radius,
     is_legal_mode_successor,
     quantize_to_nature_key,
     robot_frame_spheres,
@@ -377,12 +373,18 @@ class ReactiveMDPConfig:
     lazy_edge_validation: bool = True
     objective: str = "geometric"
     skill_epoch_distance_weight: float = 0.01
+    vel_smoothness_weight: float = 0.01
+    progress_first_tie_break: bool = True
     block_unmodelled_early_goals: bool = True
     allow_wait: bool = True
     vi_max_iters: int = 100
     vi_tie_tol: float = 1e-9
     vi_tol: float = 1e-4
     max_sum_weight: Optional[float] = None
+    use_numba_vi: bool = True
+    lazy_swept_edge_check: bool = True
+    swept_edge_rounds: int = 6
+    swept_edge_substeps: int = 3
 
 class ReactiveMDP:
     _EXIT_EDGE_CACHE_MAX = 2_000_000
@@ -422,6 +424,7 @@ class ReactiveMDP:
         self._exit_edge_cache: Dict[Tuple[Mode, bytes, int], bool] = {}
         self._exit_choice: Dict[Tuple[Mode, bytes], int] = {}
         self._state_cc_cache: Dict[Tuple[Mode, bytes], bool] = {}
+        self._swept_edge_cache: Dict[Tuple[Mode, int, int, int], bool] = {}
 
     def _cost(self, starts: np.ndarray, ends: np.ndarray) -> np.ndarray:
         """Evaluates the environment's exact multi-robot cost between batch configuration pairs"""
@@ -502,13 +505,25 @@ class ReactiveMDP:
 
     def _get_successor_mode_for(self, mode: Mode, finished: Tuple[str, ...]) -> Optional[Mode]:
         """The mode reached when EXACTLY the skills named in `finished` complete and the rest keep running"""
-        want = {t.name for t in self.roadmap.mode_active_tasks(mode)} - set(finished)
+        active = self.roadmap.mode_active_tasks(mode)
+        want = {t.name for t in active} - set(finished)
         for (src, dst) in self.roadmap.seams:
             if src != mode:
                 continue
             running = {t.name for t in active_skill_tasks(self.env, dst)}
             if running & (want | set(finished)) == want:
                 return dst
+        # Fallback for simultaneous multi-skill completion when the target mode is already
+        # modelled in the roadmap even without a direct seam from `mode`
+        fin_ids = [self.env.tasks.index(t) for t in active if t.name in set(finished)]
+        if fin_ids:
+            try:
+                nxts = self.env.get_next_modes(self.env.get_start_pos(), mode, completed_task_ids=fin_ids)
+                for cand in nxts:
+                    if cand in self.V_det or cand in self.V_skill:
+                        return cand
+            except Exception:
+                pass
         return None
 
     def _useful_modes(self) -> set:
@@ -624,14 +639,46 @@ class ReactiveMDP:
             if mode not in to_solve:
                 continue
             if mode in self.roadmap.skill_modes:
-                self._solve_skill(mode)
-                if self.config.exit_repair_rounds and self.config.validate_exit_edges:
-                    tasks, nature, active_idx = self._mode_nature(mode)
-                    graph = self.roadmap.inactive_roadmaps[mode]
-                    for _ in range(self.config.exit_repair_rounds):
-                        if self._repair_policy_exits(mode, tasks, graph, nature, active_idx) == 0:
-                            break
-                        self._solve_skill(mode)
+                prepared = self._prepare_skill(mode)
+                self._run_skill_vi(mode, prepared)
+                max_outer = max(
+                    int(self.config.exit_repair_rounds) if self.config.validate_exit_edges else 0,
+                    int(self.config.swept_edge_rounds) if self.config.lazy_swept_edge_check else 0,
+                )
+                for r_idx in range(max_outer):
+                    changed_any = False
+                    if (
+                        self.config.lazy_swept_edge_check
+                        and r_idx < int(self.config.swept_edge_rounds)
+                    ):
+                        _ts = time.perf_counter()
+                        n_blk = self._certify_policy_swept_edges(mode, prepared)
+                        self.stats["t_swept_cert"] = (
+                            self.stats.get("t_swept_cert", 0.0) + (time.perf_counter() - _ts)
+                        )
+                        if n_blk:
+                            changed_any = True
+                            self.stats["n_swept_edges_blocked"] = (
+                                self.stats.get("n_swept_edges_blocked", 0) + n_blk
+                            )
+                    if (
+                        self.config.exit_repair_rounds
+                        and self.config.validate_exit_edges
+                        and r_idx < int(self.config.exit_repair_rounds)
+                    ):
+                        _tr = time.perf_counter()
+                        changed = self._repair_policy_exits_inplace(mode, prepared)
+                        self.stats["t_exit_repair"] = (
+                            self.stats.get("t_exit_repair", 0.0) + (time.perf_counter() - _tr)
+                        )
+                        if changed:
+                            changed_any = True
+                            self.stats["n_exit_repair_rounds"] = (
+                                self.stats.get("n_exit_repair_rounds", 0) + 1
+                            )
+                    if not changed_any:
+                        break
+                    self._run_skill_vi(mode, prepared)
             else:
                 _td = time.perf_counter()
                 self._solve_deterministic(mode)
@@ -856,11 +903,6 @@ class ReactiveMDP:
         self.stats["t_connect_edge_cc"] = self.stats.get("t_connect_edge_cc", 0.0) + (time.perf_counter() - _t)
         self.stats["n_connect_all_blocked"] = self.stats.get("n_connect_all_blocked", 0) + 1
         return np.inf, -1
-
-    def evaluate_connection_costs(self, configs: np.ndarray, mode: Mode,
-                                  validate: bool = True) -> np.ndarray:
-        """evaluate_connection_cost over a whole set of configurations. Deliberately still a loop"""
-        return np.array([self.evaluate_connection_cost(q, mode, validate)[0] for q in configs])
 
     def evaluate_connection_costs(self, configs: np.ndarray, mode: Mode,
                                   validate: bool = True) -> np.ndarray:
@@ -1274,6 +1316,8 @@ class ReactiveMDP:
                 continue
             seen.add(state)
             v, nu = state
+            if v < 0 or v >= pi.shape[0] or nu < 0 or nu >= pi.shape[1]:
+                continue
             nxt_v = int(pi[v, nu])
             if nxt_v < 0:
                 continue
@@ -1402,7 +1446,23 @@ class ReactiveMDP:
         targets = self._compose_full_config(
             other, nearest, nxt_active_idx, nxt_nature.configs[nu_next])
         values = self.V_skill[nxt][nearest, nu_next]
-        return self._cost(configs, targets) + values
+        out_vals = self._cost(configs, targets) + values
+
+        # Enforce one-epoch per-robot reach consistency on skill->skill seams when at least
+        # one finite within-reach exit vertex exists, preventing VI from hallucinating large
+        # alignment teleports into the next skill mode.
+        other_slices = inactive_robot_slices(self.env, other.robots)
+        if other_slices and len(projected) > 0:
+            reach = inactive_step_radius(self.roadmap.config, self.env)
+            matched = verts[nearest]
+            max_r_dist = np.zeros(len(projected), dtype=np.float64)
+            for a, b in other_slices:
+                d_r = np.linalg.norm(projected[:, a:b] - matched[:, a:b], axis=1)
+                np.maximum(max_r_dist, d_r, out=max_r_dist)
+            within = (max_r_dist <= reach + 1e-6) & np.isfinite(out_vals)
+            if within.any():
+                out_vals = np.where(max_r_dist <= reach + 1e-6, out_vals, np.inf)
+        return out_vals
 
     def _successor_nature_state(self, nxt, branch, components) -> Optional[int]:
         """The nature state `nxt` is entered at, once the previous mode ended"""
@@ -1424,35 +1484,187 @@ class ReactiveMDP:
             return nxt_nature.index.get(key)
         return state_of(self.roadmap.mode_active_tasks(nxt)[0].name)
 
-    def _compute_early_goal_values(self, mode, graph, nature) -> Dict[int, np.ndarray]:
+    def _compute_early_goal_values(self, mode, graph, nature, active_idx=None) -> Dict[int, np.ndarray]:
         """
         Extracts downstream cost-to-go columns for vertices where an inactive robot completes its task
-        early while the mode's skills are all still running
+        early while the mode's skills are all still running — supporting BOTH:
+          (1) geometric-only early completions (active skill set unchanged), and
+          (2) concurrent-skill co-entry (an inactive robot enters a new skill mid-mode,
+              e.g. [0, 4] -> [1, 4], shrinking `other.indices` and entering a joint NatureSet).
         """
-        nxt = self._get_successor_mode_for(mode, finished=())
-        if nxt is None or nxt not in self.V_skill:
+        if graph.n_vertices == 0:
             return {}
-        other = self.roadmap.inactive_roadmaps[nxt]
-        _, nxt_nature, _ = self._mode_nature(nxt)
-        goal_vertices = graph.seeds.get("task_goal", [])
-        if (np.array_equal(graph.indices, other.indices)
-                and nxt_nature.n_states == nature.n_states):
-            return {
-                v: self.V_skill[nxt][self._find_nearest_vertex(other, graph.vertices[v])]
-                for v in goal_vertices
-            }
-        return {}
+        cur_tasks = self.roadmap.mode_active_tasks(mode)
+        cur_names = [t.name for t in cur_tasks]
+        if active_idx is None:
+            active_idx = subspace_indices(self.env, [r for t in cur_tasks for r in t.robots])
 
-    def _unmodelled_early_goal_vertices(self, mode, graph, nature, active_idx) -> List[int]:
+        # Gather all vertices on or near an inactive robot's geometric task goal
+        cand_set = set(int(v) for v in graph.seeds.get("task_goal", []))
+        inact_slices = inactive_robot_slices(self.env, graph.robots)
+        for r_name, (a, b) in zip(graph.robots, inact_slices):
+            r_idx = self.env.robots.index(r_name)
+            tid = mode.task_ids[r_idx]
+            task = self.env.tasks[tid]
+            if task.goal is None or getattr(task, "skill", None) is not None:
+                continue
+            try:
+                g_pt = task.goal.sample(mode)
+            except Exception:
+                continue
+            if g_pt is None or len(g_pt) != (b - a):
+                continue
+            dists = np.linalg.norm(graph.vertices[:, a:b] - np.asarray(g_pt, dtype=np.float64), axis=1)
+            hits = np.nonzero(dists < 1e-2)[0]
+            cand_set.update(int(v) for v in hits)
+
+        if not cand_set:
+            return {}
+
+        # Reverse index for current nature state -> component tuple (if already joint)
+        cur_rev = None
+        if nature.is_joint and nature.index is not None:
+            cur_rev = {idx: tup for tup, idx in nature.index.items()}
+
+        graph_idx_pos = {int(c): k for k, c in enumerate(graph.indices)}
+        inherited: Dict[int, np.ndarray] = {}
+        inherited_modes: Dict[int, Mode] = {}
+
+        for v in sorted(cand_set):
+            q = self._compose_full_config(graph, [v], active_idx, nature.configs[nature.initial])[0]
+            cfg = self.env.get_start_pos().from_flat(q)
+            try:
+                if not self.env.is_transition(cfg, mode):
+                    continue
+                nxts = self.env.get_next_modes(cfg, mode)
+            except ValueError:
+                continue
+            if not nxts:
+                continue
+
+            # Pick the best modelled successor skill mode (prefer one with finite V)
+            nxt = None
+            for cand_m in nxts:
+                if cand_m in self.V_skill and np.isfinite(self.V_skill[cand_m]).any():
+                    nxt = cand_m
+                    break
+            if nxt is None:
+                continue
+
+            other = self.roadmap.inactive_roadmaps[nxt]
+            _, nxt_nature, _ = self._mode_nature(nxt)
+
+            # Case 1: active skill set unchanged (inactive robot completed a geometric task)
+            if (np.array_equal(graph.indices, other.indices)
+                    and nxt_nature.n_states == nature.n_states):
+                v_other = self._find_nearest_vertex(other, graph.vertices[v])
+                other_slices = inactive_robot_slices(self.env, other.robots)
+                if other_slices:
+                    reach = inactive_step_radius(self.roadmap.config, self.env)
+                    max_gap = max(
+                        float(np.linalg.norm(other.vertices[v_other, a:b] - graph.vertices[v, a:b]))
+                        for a, b in other_slices
+                    )
+                    if max_gap > reach + 1e-6:
+                        continue
+                col = self.V_skill[nxt][v_other]
+                if np.isfinite(col).any():
+                    inherited[int(v)] = col.copy()
+                    inherited_modes[int(v)] = nxt
+                continue
+
+            # Case 2: concurrent-skill co-entry (an inactive robot starts a NEW skill mid-mode!)
+            if nxt_nature.is_joint and nxt_nature.components and nxt_nature.index is not None:
+                if not set(cur_names).issubset(set(nxt_nature.components)):
+                    continue
+                if len(other.indices) == 0:
+                    v_other = 0
+                else:
+                    if not all(int(c) in graph_idx_pos for c in other.indices):
+                        continue
+                    proj_pos = [graph_idx_pos[int(c)] for c in other.indices]
+                    q_other_sub = graph.vertices[v, proj_pos]
+                    v_other = self._find_nearest_vertex(other, q_other_sub)
+                    # Enforce one-epoch per-robot reach consistency on remaining inactive robots
+                    other_slices = inactive_robot_slices(self.env, other.robots)
+                    if other_slices:
+                        reach = inactive_step_radius(self.roadmap.config, self.env)
+                        max_gap = max(
+                            float(np.linalg.norm(other.vertices[v_other, a:b] - q_other_sub[a:b]))
+                            for a, b in other_slices
+                        )
+                        if max_gap > reach + 1e-6:
+                            continue
+
+                col = np.full(nature.n_states, np.inf, dtype=np.float64)
+                nxt_v_row = self.V_skill[nxt][v_other]
+                for nu in range(nature.n_states):
+                    if cur_rev is not None:
+                        tup = cur_rev.get(nu)
+                        if tup is None:
+                            continue
+                        cur_map = {name: int(st) for name, st in zip(nature.components, tup)}
+                    else:
+                        cur_map = {cur_names[0]: int(nu)}
+                    key_list = []
+                    ok_key = True
+                    for cname in nxt_nature.components:
+                        if cname in cur_map:
+                            key_list.append(cur_map[cname])
+                        else:
+                            fresh_nat = self.roadmap.nature_sets.get(cname)
+                            if fresh_nat is None:
+                                ok_key = False
+                                break
+                            key_list.append(int(fresh_nat.initial))
+                    if not ok_key:
+                        continue
+                    nxt_nu = nxt_nature.index.get(tuple(key_list))
+                    if nxt_nu is not None:
+                        val = float(nxt_v_row[nxt_nu])
+                        if np.isfinite(val):
+                            col[nu] = val
+                if np.isfinite(col).any():
+                    inherited[int(v)] = col
+                    inherited_modes[int(v)] = nxt
+
+        if not hasattr(self, "inherited_modes"):
+            self.inherited_modes = {}
+        self.inherited_modes[mode] = inherited_modes
+        return inherited
+
+    def _unmodelled_early_goal_vertices(self, mode, graph, nature, active_idx, inherited=None) -> List[int]:
         """
         Inactive-roadmap vertices where the EXECUTOR would leave this mode into a mode the model does
-        not contain
+        not contain (or cannot map into via `inherited`).
         """
-        seeds = graph.seeds.get("task_goal", [])
-        if not seeds or self.config.block_unmodelled_early_goals is False:
+        if graph.n_vertices == 0 or self.config.block_unmodelled_early_goals is False:
+            return []
+        cand_set = set(int(v) for v in graph.seeds.get("task_goal", []))
+        # Also include any vertex near a geometric goal of an inactive robot's current task
+        inact_slices = inactive_robot_slices(self.env, graph.robots)
+        for r_name, (a, b) in zip(graph.robots, inact_slices):
+            r_idx = self.env.robots.index(r_name)
+            tid = mode.task_ids[r_idx]
+            task = self.env.tasks[tid]
+            if task.goal is None or getattr(task, "skill", None) is not None:
+                continue
+            try:
+                g_pt = task.goal.sample(mode)
+            except Exception:
+                continue
+            if g_pt is None or len(g_pt) != (b - a):
+                continue
+            dists = np.linalg.norm(graph.vertices[:, a:b] - np.asarray(g_pt, dtype=np.float64), axis=1)
+            hits = np.nonzero(dists < 1e-2)[0]
+            cand_set.update(int(v) for v in hits)
+
+        if not cand_set:
             return []
         out: List[int] = []
-        for v in seeds:
+        for v in sorted(cand_set):
+            if inherited is not None and int(v) in inherited:
+                continue
             q = self._compose_full_config(graph, [v], active_idx, nature.configs[nature.initial])[0]
             config = self.env.get_start_pos().from_flat(q)
             try:
@@ -1462,7 +1674,11 @@ class ReactiveMDP:
             except ValueError:
                 continue
 
-            if nxt and not any(m in self.V_skill or m in self.det_nodes for m in nxt):
+            if nxt and not any(
+                (m in self.V_skill and np.isfinite(self.V_skill[m]).any())
+                or (m in self.det_nodes and m in self.V_det and np.isfinite(self.V_det[m]).any())
+                for m in nxt
+            ):
                 out.append(int(v))
         return out
 
@@ -1489,8 +1705,56 @@ class ReactiveMDP:
             order.extend(remaining)
         return order
 
-    def _solve_skill(self, mode: Mode):
-        """Solves optimal reactive policy in a skill mode via backward expectimax Bellman updates"""
+    def _repair_policy_exits_inplace(self, mode: Mode, prepared: dict) -> int:
+        """
+        Collision-checks only the exit edges the current policy actually uses, patching
+        ``prepared['exit_values']`` in-place so exit repair only re-runs VI (not mask/exits/chunks).
+        """
+        tasks = prepared["tasks"]
+        graph = prepared["graph"]
+        nature = prepared["nature"]
+        active_idx = prepared["active_idx"]
+        exit_values = prepared["exit_values"]
+
+        repaired = 0
+        touched_cells = set()
+        for v, nu in self._policy_exit_states(mode, graph, nature):
+            for nxt, active_config in self._exit_targets(mode, tasks, nature, nu):
+                if nxt is None or nxt not in self.V_det:
+                    continue
+                q = self._compose_full_config(graph, [v], active_idx, active_config)[0]
+                if (nxt, q.tobytes()) in self._exit_choice:
+                    continue
+                _, node = self.evaluate_connection_cost(q, nxt, validate=True, wide=True)
+                if node != self._optimistic_choice(q, nxt):
+                    repaired += 1
+                    touched_cells.add((v, nu))
+
+        # Recompute ONLY the modified (v, nu) cells in exit_values
+        if touched_cells:
+            for v, nu in touched_cells:
+                v_arr = np.array([v], dtype=int)
+                if not nature.is_joint:
+                    nxt = self._get_successor_mode(mode, tasks[0], still_active=False)
+                    val = self._boundary_values(
+                        nxt, graph, v_arr, active_idx, nature.exits[nu], None)[0]
+                    exit_values[v, nu] = val
+                else:
+                    branches = (nature.exit_branches or {}).get(nu, [])
+                    total_v = 0.0
+                    for branch in branches:
+                        nxt = self._get_successor_mode_for(mode, branch.finished)
+                        bv = self._boundary_values(
+                            nxt, graph, v_arr, active_idx, branch.active_config,
+                            branch, nature.components)[0]
+                        total_v += branch.prob * bv
+                    exit_values[v, nu] = total_v
+
+        self.stats["n_exit_repairs"] = self.stats.get("n_exit_repairs", 0) + repaired
+        return repaired
+
+    def _prepare_skill(self, mode: Mode) -> dict:
+        """Precomputes mask, exit values, chunk costs, and action graph ONCE per skill mode."""
         graph = self.roadmap.inactive_roadmaps[mode]
         tasks, nature, active_idx = self._mode_nature(mode)
         n_vertices, n_nature = graph.n_vertices, nature.n_states
@@ -1502,7 +1766,7 @@ class ReactiveMDP:
             for j, _ in adjacent:
                 src.append(i)
                 dst.append(j)
-        src, dst = np.asarray(src), np.asarray(dst)
+        src, dst = np.asarray(src, dtype=int), np.asarray(dst, dtype=int)
         self.stats["n_actions"] = self.stats.get("n_actions", 0) + len(src)
         self.stats["n_nature"] = self.stats.get("n_nature", 0) + n_nature
         self.stats["n_skill_vertices"] = self.stats.get("n_skill_vertices", 0) + n_vertices
@@ -1516,9 +1780,9 @@ class ReactiveMDP:
         exit_values = self._compute_skill_exit_values(mode, tasks, graph, nature, active_idx)
         _t2 = time.perf_counter()
         self.stats["t_exit"] = self.stats.get("t_exit", 0.0) + (_t2 - _t1)
-        inherited = self._compute_early_goal_values(mode, graph, nature)
+        inherited = self._compute_early_goal_values(mode, graph, nature, active_idx=active_idx)
 
-        for v in self._unmodelled_early_goal_vertices(mode, graph, nature, active_idx):
+        for v in self._unmodelled_early_goal_vertices(mode, graph, nature, active_idx, inherited=inherited):
             blocked[v, :] = True
         self.exit_values[mode], self.inherited[mode] = exit_values, inherited
 
@@ -1527,7 +1791,6 @@ class ReactiveMDP:
         exit_finite = np.isfinite(exit_values).any(axis=0)
         dead = blocked.all(axis=0).copy()
         if no_choice:
-
             for nu in reversed(order):
                 if dead[nu]:
                     continue
@@ -1543,7 +1806,6 @@ class ReactiveMDP:
             for nu in range(nature.n_states):
                 keep = [(x, p) for x, p in nature.kernel[nu] if x == DONE or not dead[x]]
                 total_p = sum(p for _, p in keep)
-
                 kernel.append([(x, p / total_p) for x, p in keep] if total_p > 0.0
                               else list(nature.kernel[nu]))
 
@@ -1553,9 +1815,10 @@ class ReactiveMDP:
         ends_I = self._compose_full_config(graph, dst, active_idx, active_q_dummy)
         s_I = batch_config_cost(starts_I, ends_I, self.env.cost_metric, "sum", tmp_agent_slice=self.slice)
         m_I = batch_config_cost(starts_I, ends_I, self.env.cost_metric, "max", w=0.0, tmp_agent_slice=self.slice)
-        chunk_costs = {}
-        geometry_keys_seen = set()
 
+        # Vectorized chunk_costs across all (nu, x) transitions in one batch call
+        trans_pairs = []
+        geometry_keys_seen = set()
         for nu in range(n_nature):
             for x, _ in kernel[nu]:
                 if x == DONE:
@@ -1564,13 +1827,21 @@ class ReactiveMDP:
                 else:
                     end_config = nature.configs[x]
                     key = (int(group_of[nu]), int(group_of[x]))
-
-                start_A = self._compose_full_config(graph, [0], active_idx, nature.configs[nu])
-                end_A = self._compose_full_config(graph, [0], active_idx, end_config)
-                s_A = batch_config_cost(start_A, end_A, self.env.cost_metric, "sum", tmp_agent_slice=self.slice)[0]
-                m_A = batch_config_cost(start_A, end_A, self.env.cost_metric, "max", w=0.0, tmp_agent_slice=self.slice)[0]
-                chunk_costs[(nu, x)] = (m_A, s_A)
+                trans_pairs.append((nu, x, nature.configs[nu], end_config))
                 geometry_keys_seen.add(key)
+
+        chunk_costs = {}
+        if trans_pairs:
+            n_tr = len(trans_pairs)
+            starts_A = np.tile(self.template, (n_tr, 1))
+            ends_A = np.tile(self.template, (n_tr, 1))
+            for k_tr, (_, _, q_s, q_e) in enumerate(trans_pairs):
+                starts_A[k_tr, active_idx] = q_s
+                ends_A[k_tr, active_idx] = q_e
+            s_A_arr = batch_config_cost(starts_A, ends_A, self.env.cost_metric, "sum", tmp_agent_slice=self.slice)
+            m_A_arr = batch_config_cost(starts_A, ends_A, self.env.cost_metric, "max", w=0.0, tmp_agent_slice=self.slice)
+            for k_tr, (nu, x, _, _) in enumerate(trans_pairs):
+                chunk_costs[(nu, x)] = (float(m_A_arr[k_tr]), float(s_A_arr[k_tr]))
 
         mode_bytes = 5 * len(src) * 8 + 2 * len(chunk_costs) * 8
         self.stats["n_transitions"] = self.stats.get("n_transitions", 0) + len(chunk_costs)
@@ -1582,58 +1853,268 @@ class ReactiveMDP:
             self.stats.get("geometry_sum_bytes", 0) + mode_bytes)
         _t3 = time.perf_counter()
         self.stats["t_chunk"] = self.stats.get("t_chunk", 0.0) + (_t3 - _t2)
-        n_iters = 0
+
+        layered = kernel_is_layered(nature)
+        self.stats["vi_layered_modes"] = self.stats.get("vi_layered_modes", 0) + int(layered)
+
+        # Build CSR representation for Numba-JIT Bellman VI and O(1) edge lookup
+        row_ptr = np.zeros(n_vertices + 1, dtype=np.int64)
+        for v_i, adjacent in enumerate(graph.adjacency):
+            deg = len(adjacent) + (1 if self.config.allow_wait else 0)
+            row_ptr[v_i + 1] = row_ptr[v_i] + deg
+        edge_lookup: Dict[Tuple[int, int], int] = {}
+        for e_i in range(len(src)):
+            edge_lookup[(int(src[e_i]), int(dst[e_i]))] = e_i
+
+        k_ptr = np.zeros(n_nature + 1, dtype=np.int64)
+        k_next_l: List[int] = []
+        k_prob_l: List[float] = []
+        k_mA_l: List[float] = []
+        k_sA_l: List[float] = []
+        for nu in range(n_nature):
+            for x, p in kernel[nu]:
+                k_next_l.append(-1 if x == DONE else int(x))
+                k_prob_l.append(float(p))
+                m_A_v, s_A_v = chunk_costs[(nu, x)]
+                k_mA_l.append(m_A_v)
+                k_sA_l.append(s_A_v)
+            k_ptr[nu + 1] = len(k_next_l)
+
+        inh_v = np.asarray(list(inherited.keys()), dtype=np.int64)
+        inh_vals = (
+            np.asarray([inherited[int(v)] for v in inh_v], dtype=np.float64)
+            if len(inh_v)
+            else np.zeros((0, n_nature), dtype=np.float64)
+        )
+
+        # Pre-seed any previously known colliding swept edges from _swept_edge_cache
+        blocked_edge_keys: set = set()
+        if self._swept_edge_cache:
+            for (c_mode, c_v, c_nv, c_nu), is_ok in self._swept_edge_cache.items():
+                if not is_ok and c_mode == mode and c_nu < n_nature:
+                    e_idx = edge_lookup.get((c_v, c_nv))
+                    if e_idx is not None:
+                        blocked_edge_keys.add(e_idx * n_nature + c_nu)
+
+        return {
+            "graph": graph,
+            "tasks": tasks,
+            "nature": nature,
+            "active_idx": active_idx,
+            "src": src,
+            "dst": dst,
+            "s_I": np.ascontiguousarray(s_I, dtype=np.float64),
+            "m_I": np.ascontiguousarray(m_I, dtype=np.float64),
+            "w": w,
+            "blocked": np.ascontiguousarray(blocked, dtype=np.bool_),
+            "exit_values": np.ascontiguousarray(exit_values, dtype=np.float64),
+            "inherited": inherited,
+            "order": order,
+            "order_rev": np.asarray(list(reversed(order)), dtype=np.int64),
+            "kernel": kernel,
+            "chunk_costs": chunk_costs,
+            "layered": layered,
+            "row_ptr": row_ptr,
+            "col_dst": np.ascontiguousarray(dst, dtype=np.int64),
+            "edge_lookup": edge_lookup,
+            "k_ptr": k_ptr,
+            "k_next": np.asarray(k_next_l, dtype=np.int64),
+            "k_prob": np.asarray(k_prob_l, dtype=np.float64),
+            "k_mA": np.asarray(k_mA_l, dtype=np.float64),
+            "k_sA": np.asarray(k_sA_l, dtype=np.float64),
+            "inh_v": inh_v,
+            "inh_vals": inh_vals,
+            "blocked_edge_keys": blocked_edge_keys,
+        }
+
+    def _certify_policy_swept_edges(self, mode: Mode, prepared: dict) -> int:
+        """Lazy-MDP swept-edge certification: forward-sweep the current policy pi_skill[mode]
+        from entry vertices and batch-validate interpolated mid-epoch states for every
+        policy-used (v -> v', nu -> nu') transition in ONE CoMotion SIMD call.
+        Any colliding transition is blocked in ``prepared['blocked_edge_keys']``."""
+        pi = self.pi_skill.get(mode)
+        if pi is None:
+            return 0
+        graph = prepared["graph"]
+        nature = prepared["nature"]
+        active_idx = prepared["active_idx"]
+        edge_lookup = prepared["edge_lookup"]
+        blocked_edge_keys = prepared["blocked_edge_keys"]
+        n_nature = nature.n_states
+        n_sub = max(1, int(self.config.swept_edge_substeps))
+
+        if graph.n_vertices == 0 or len(graph.indices) == 0:
+            return 0
+
+        # Collect all (v, v_next, nu, x) transitions reachable under current policy pi
+        reached = {x for nu in range(n_nature) for x, _ in nature.kernel[nu] if x != DONE}
+        sources = [nu for nu in range(n_nature) if nu not in reached] or [nature.initial]
+        seen = set()
+        stack = [(v, nu) for v in self._mode_entry_vertices(mode, graph) for nu in sources]
+        to_check = []  # list of (v, nxt_v, nu, x_or_DONE, q_a_start, q_a_end)
+        queued_triples = set()
+
+        while stack:
+            state = stack.pop()
+            if state in seen:
+                continue
+            seen.add(state)
+            v, nu = state
+            if v < 0 or v >= pi.shape[0] or nu < 0 or nu >= pi.shape[1]:
+                continue
+            nxt_v = int(pi[v, nu])
+            if nxt_v < 0:
+                continue
+            for x, _ in nature.kernel[nu]:
+                if x != DONE:
+                    stack.append((nxt_v, x))
+                cache_key = (mode, v, nxt_v, nu)
+                if cache_key in self._swept_edge_cache or (v, nxt_v, nu) in queued_triples:
+                    continue
+                q_a0 = nature.configs[nu]
+                if x == DONE:
+                    q_a1 = nature.exits.get(nu, q_a0)
+                else:
+                    q_a1 = nature.configs[x]
+                to_check.append((v, nxt_v, nu, q_a0, q_a1))
+                queued_triples.add((v, nxt_v, nu))
+
+        if not to_check:
+            return 0
+
+        # Build all mid-epoch interpolated configurations in one contiguous matrix
+        alphas = np.linspace(0.0, 1.0, n_sub + 2, dtype=np.float64)[1:-1]
+        n_tr = len(to_check)
+        n_tot = n_tr * len(alphas)
+        configs = np.tile(self.template, (n_tot, 1))
+        inact_idx = graph.indices
+        verts = graph.vertices
+        row = 0
+        for v, nxt_v, _, q_a0, q_a1 in to_check:
+            qi0 = verts[v]
+            qi1 = verts[nxt_v]
+            di = qi1 - qi0
+            da = q_a1 - q_a0
+            for a in alphas:
+                configs[row, inact_idx] = qi0 + a * di
+                configs[row, active_idx] = q_a0 + a * da
+                row += 1
+
+        if hasattr(self.env, "batch_is_collision_free"):
+            ok_flat = self.env.batch_is_collision_free(configs, mode)
+        else:
+            self.env.set_to_mode(mode)
+            ok_flat = np.asarray(
+                [self.env.is_collision_free_np(q, mode, set_mode=False) for q in configs],
+                dtype=bool,
+            )
+        ok_mat = ok_flat.reshape(n_tr, len(alphas)).all(axis=1)
+        self.stats["n_swept_cc"] = self.stats.get("n_swept_cc", 0) + n_tot
+
+        newly_blocked = 0
+        for idx_t, (v, nxt_v, nu, _, _) in enumerate(to_check):
+            is_free = bool(ok_mat[idx_t])
+            cache_key = (mode, v, nxt_v, nu)
+            # Only mark cache True if all outgoing nature branches at (v, nxt_v, nu) passed
+            prev = self._swept_edge_cache.get(cache_key)
+            if prev is None:
+                self._swept_edge_cache[cache_key] = is_free
+            elif not is_free:
+                self._swept_edge_cache[cache_key] = False
+            if not is_free:
+                e_idx = edge_lookup.get((v, nxt_v))
+                if e_idx is not None:
+                    ek = e_idx * n_nature + nu
+                    if ek not in blocked_edge_keys:
+                        blocked_edge_keys.add(ek)
+                        newly_blocked += 1
+        return newly_blocked
+
+    def _run_skill_vi(self, mode: Mode, prepared: dict) -> None:
+        """Runs the backward expectimax Bellman sweep for a prepared skill mode.
+        Uses Numba-JIT CSR kernel when available (20-50x faster on dense/cyclic MDPs)."""
+        _t3 = time.perf_counter()
+        graph = prepared["graph"]
+        nature = prepared["nature"]
+        src = prepared["src"]
+        dst = prepared["dst"]
+        s_I = prepared["s_I"]
+        m_I = prepared["m_I"]
+        w = prepared["w"]
+        blocked = prepared["blocked"]
+        exit_values = prepared["exit_values"]
+        inherited = prepared["inherited"]
+        order = prepared["order"]
+        kernel = prepared["kernel"]
+        chunk_costs = prepared["chunk_costs"]
+        layered = prepared["layered"]
+        blocked_edge_keys = prepared["blocked_edge_keys"]
+
+        n_vertices, n_nature = graph.n_vertices, nature.n_states
         is_sum = self.env.cost_reduction == "sum"
         is_time = self.config.objective == "time"
         duration = self.env.v_ref / self.roadmap.config.decision_frequency if is_time else 0.0
         dist_wt = self.config.skill_epoch_distance_weight if is_time else 1.0
-        w_sI = w * s_I
-        geo_buf = np.empty(len(src))
-        term_buf = np.empty(len(src))
-        layered = kernel_is_layered(nature)
+        step_r = max(1e-6, float(inactive_step_radius(self.roadmap.config, self.env)))
+        smooth_wt = float(self.config.vel_smoothness_weight) / step_r if is_time else 0.0
+        progress_first = bool(self.config.progress_first_tie_break)
         max_sweeps = 1 if layered else self.config.vi_max_iters
-        self.stats["vi_layered_modes"] = self.stats.get("vi_layered_modes", 0) + int(layered)
+
         if _HAS_NUMBA and self.config.use_numba_vi and n_vertices > 0 and n_nature > 0:
-            row_ptr = np.zeros(n_vertices + 1, dtype=np.int64)
-            for v_i, adjacent in enumerate(graph.adjacency):
-                deg = len(adjacent) + (1 if self.config.allow_wait else 0)
-                row_ptr[v_i + 1] = row_ptr[v_i] + deg
-            k_ptr = np.zeros(n_nature + 1, dtype=np.int64)
-            k_next_l, k_prob_l, k_mA_l, k_sA_l = [], [], [], []
-            for nu in range(n_nature):
-                for x, p in kernel[nu]:
-                    k_next_l.append(-1 if x == DONE else int(x))
-                    k_prob_l.append(float(p))
-                    m_A_v, s_A_v = chunk_costs[(nu, x)]
-                    k_mA_l.append(m_A_v)
-                    k_sA_l.append(s_A_v)
-                k_ptr[nu + 1] = len(k_next_l)
-            inh_v = np.asarray(list(inherited.keys()), dtype=np.int64)
-            inh_vals = (
-                np.asarray([inherited[int(v)] for v in inh_v], dtype=np.float64)
-                if len(inh_v) else np.zeros((0, n_nature), dtype=np.float64)
+            blk_arr = (
+                np.asarray(sorted(blocked_edge_keys), dtype=np.int64)
+                if blocked_edge_keys
+                else np.empty(0, dtype=np.int64)
             )
             fn = _bellman_vi_numba if max_sweeps == 1 else _bellman_vi_numba_cyclic
             V, pi, n_iters = fn(
-                n_vertices, n_nature, row_ptr, np.ascontiguousarray(dst, dtype=np.int64),
-                np.ascontiguousarray(s_I, dtype=np.float64), np.ascontiguousarray(m_I, dtype=np.float64),
-                k_ptr, np.asarray(k_next_l, dtype=np.int64), np.asarray(k_prob_l, dtype=np.float64),
-                np.asarray(k_mA_l, dtype=np.float64), np.asarray(k_sA_l, dtype=np.float64),
-                np.asarray(list(reversed(order)), dtype=np.int64),
-                np.ascontiguousarray(blocked, dtype=np.bool_),
-                np.ascontiguousarray(exit_values, dtype=np.float64),
-                inh_v, inh_vals, np.empty(0, dtype=np.int64),
-                is_sum, is_time, float(w), float(duration), float(dist_wt), 0.0, False,
-                float(self.config.vi_tie_tol), float(self.config.vi_tol), int(max_sweeps),
+                n_vertices,
+                n_nature,
+                prepared["row_ptr"],
+                prepared["col_dst"],
+                s_I,
+                m_I,
+                prepared["k_ptr"],
+                prepared["k_next"],
+                prepared["k_prob"],
+                prepared["k_mA"],
+                prepared["k_sA"],
+                prepared["order_rev"],
+                blocked,
+                exit_values,
+                prepared["inh_v"],
+                prepared["inh_vals"],
+                blk_arr,
+                is_sum,
+                is_time,
+                float(w),
+                float(duration),
+                float(dist_wt),
+                float(smooth_wt),
+                progress_first,
+                float(self.config.vi_tie_tol),
+                float(self.config.vi_tol),
+                int(max_sweeps),
             )
         else:
+            n_iters = 0
+            w_sI = w * s_I
+            smooth_vec = smooth_wt * (m_I ** 2) if is_time else np.zeros_like(m_I)
+            geo_buf = np.empty(len(src))
+            term_buf = np.empty(len(src))
+            onw_buf = np.empty(len(src))
             V = np.zeros((n_vertices, n_nature))
             pi = np.full((n_vertices, n_nature), -1, dtype=int)
+            blk_by_nu: Dict[int, List[int]] = {}
+            for ek in blocked_edge_keys:
+                e_i, nu_i = divmod(ek, n_nature)
+                blk_by_nu.setdefault(nu_i, []).append(e_i)
             for _ in range(max_sweeps):
                 delta = 0.0
                 for nu in reversed(order):
                     previous_column = V[:, nu].copy() if max_sweeps > 1 else None
                     total = np.zeros(len(src))
+                    onw_total = np.zeros(len(src))
 
                     for x, p in kernel[nu]:
                         if x == DONE:
@@ -1649,12 +2130,17 @@ class ReactiveMDP:
                             geo_buf += w * s_A
                         if is_time:
                             geo_buf *= dist_wt
+                            geo_buf += smooth_vec
                             geo_buf += duration
 
-                        np.take(onward, dst, out=term_buf)
-                        term_buf += geo_buf
+                        np.take(onward, dst, out=onw_buf)
+                        onw_total += p * onw_buf
+                        np.add(onw_buf, geo_buf, out=term_buf)
                         term_buf *= p
                         total += term_buf
+
+                    if nu in blk_by_nu:
+                        total[blk_by_nu[nu]] = np.inf
 
                     column = np.full(n_vertices, np.inf)
                     np.minimum.at(column, src, total)
@@ -1662,7 +2148,10 @@ class ReactiveMDP:
                     tol = 1e-12 + self.config.vi_tie_tol * np.abs(column[src])
                     tie = np.nonzero(total <= column[src] + tol)[0]
                     gi = s_I if is_sum else m_I
-                    tie = tie[np.argsort(-gi[tie], kind="stable")]
+                    if progress_first:
+                        tie = tie[np.lexsort((-gi[tie], -np.round(onw_total[tie], 8)))]
+                    else:
+                        tie = tie[np.argsort(-gi[tie], kind="stable")]
                     choice = np.full(n_vertices, -1, dtype=int)
                     choice[src[tie]] = dst[tie]
 
@@ -1684,8 +2173,94 @@ class ReactiveMDP:
 
         _t4 = time.perf_counter()
         self.stats["t_vi"] = self.stats.get("t_vi", 0.0) + (_t4 - _t3)
-        self.stats["vi_iterations"] = max(self.stats.get("vi_iterations", 0), n_iters)
+        self.stats["vi_iterations"] = max(self.stats.get("vi_iterations", 0), int(n_iters))
         self.V_skill[mode], self.pi_skill[mode], self.blocked[mode] = V, pi, blocked
+
+    def policy_reachable_modes(self) -> List[Mode]:
+        """LAO* policy envelope: modes actually reachable from start_mode under the
+        current optimal policy (pi_det, pi_skill). Used to focus policy shortcutting
+        and inactive densification strictly where the optimal policy spends mass."""
+        start_mode = self.env.get_start_mode()
+        visited = []
+        seen = set()
+        queue = deque([start_mode])
+        seen.add(start_mode)
+
+        while queue:
+            mode = queue.popleft()
+            visited.append(mode)
+            if self.env.is_terminal_mode(mode):
+                continue
+            if mode in self.V_det:
+                exits = self.det_exit.get(mode, {})
+                pi = self.pi_det.get(mode)
+                V = self.V_det[mode]
+                # Follow policy from entry nodes (or global start) to find chosen exit modes
+                entry_qs = self.roadmap.get_mode_entry_configs(mode)
+                if mode == start_mode:
+                    entry_qs = [np.asarray(self.env.get_start_pos().state(), dtype=np.float64)] + list(entry_qs)
+                nodes = self.det_nodes[mode]
+                node_qs = np.stack([np.asarray(n.state.q.state()) for n in nodes]) if nodes else None
+                next_modes = set()
+                if node_qs is not None and len(nodes):
+                    for q_e in entry_qs[:12]:
+                        d = np.linalg.norm(node_qs - q_e, axis=1)
+                        # Prefer nearest finite node
+                        fin = np.isfinite(V)
+                        if not fin.any():
+                            continue
+                        d_masked = np.where(fin, d, np.inf)
+                        i = int(np.argmin(d_masked))
+                        seen_i = set()
+                        while i >= 0 and i not in seen_i:
+                            seen_i.add(i)
+                            nxt_i = int(pi[i])
+                            if nxt_i < 0:
+                                break
+                            i = nxt_i
+                        child = exits.get(i)
+                        if child is not None:
+                            next_modes.add(child.state.mode)
+                if not next_modes:
+                    for child in exits.values():
+                        next_modes.add(child.state.mode)
+                for nm in next_modes:
+                    if nm not in seen:
+                        seen.add(nm)
+                        queue.append(nm)
+            elif mode in self.V_skill:
+                tasks, nature, _ = self._mode_nature(mode)
+                graph = self.roadmap.inactive_roadmaps.get(mode)
+                if graph is None:
+                    continue
+                next_modes = set()
+                for v_ex, nu in self._policy_exit_states(mode, graph, nature):
+                    for nxt, _ in self._exit_targets(mode, tasks, nature, nu):
+                        if nxt is not None:
+                            next_modes.add(nxt)
+                # Also follow any early-goal inherited skill mode reached by the policy!
+                inh_map = getattr(self, "inherited_modes", {}).get(mode, {})
+                if inh_map:
+                    pi_m = self.pi_skill.get(mode)
+                    if pi_m is not None:
+                        reached_v = set(int(x) for x in np.unique(pi_m) if x >= 0)
+                        for v_inh, m_inh in inh_map.items():
+                            if v_inh in reached_v:
+                                next_modes.add(m_inh)
+                if not next_modes:
+                    for src_m, dst_m in self.roadmap.seams:
+                        if src_m == mode:
+                            next_modes.add(dst_m)
+                for nm in next_modes:
+                    if nm not in seen:
+                        seen.add(nm)
+                        queue.append(nm)
+        return visited
+
+    def _solve_skill(self, mode: Mode):
+        """Solves optimal reactive policy in a skill mode via backward expectimax Bellman updates"""
+        prepared = self._prepare_skill(mode)
+        self._run_skill_vi(mode, prepared)
 
     def validated_chain(self, mode: Mode, node: int, max_repairs: int = 8) -> List[int]:
         """
@@ -1715,6 +2290,43 @@ class ReactiveMDP:
             self._connect_cache.pop(mode, None)
             self._solve_deterministic(mode)
         return chain
+
+    def min_epochs_to_exit(self, mode: Mode, nu: int) -> int:
+        """Minimum number of decision epochs from nature state `nu` before DONE can occur.
+        Returns 1 if DONE is reachable in one step from `nu`, >= 2 if the skill is guaranteed
+        to run for at least that many epochs (e.g., right after starting a retry attempt)."""
+        cache = getattr(self, "_min_exit_epochs_cache", None)
+        if cache is None:
+            cache = {}
+            self._min_exit_epochs_cache = cache
+        dist = cache.get(mode)
+        if dist is None:
+            _, nature, _ = self._mode_nature(mode)
+            n = nature.n_states
+            dist = np.full(n, 999, dtype=np.int32)
+            radj: List[List[int]] = [[] for _ in range(n)]
+            q = deque()
+            for s in range(n):
+                for nx, p in nature.kernel[s]:
+                    if p <= 0.0:
+                        continue
+                    if nx == DONE:
+                        if dist[s] > 1:
+                            dist[s] = 1
+                            q.append(s)
+                    elif 0 <= nx < n:
+                        radj[nx].append(s)
+            while q:
+                u = q.popleft()
+                du = int(dist[u]) + 1
+                for prev in radj[u]:
+                    if du < dist[prev]:
+                        dist[prev] = du
+                        q.append(prev)
+            cache[mode] = dist
+        if 0 <= nu < len(dist):
+            return int(dist[nu])
+        return 1
 
     def get_start_cost_to_go(self) -> float:
         """

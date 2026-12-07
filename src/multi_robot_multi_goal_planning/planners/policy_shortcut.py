@@ -10,6 +10,7 @@ from multi_robot_multi_goal_planning.problems.planning_env import Mode, State
 from multi_robot_multi_goal_planning.problems.util import skill_edge_seconds
 
 from . import shortcutting
+from . import shortcutting_new
 from .reactive_mdp import ReactiveMDP, ReactiveMDPConfig
 from .rrt_skills import Node
 from .rrt_skills_reactive import (
@@ -20,7 +21,7 @@ from .rrt_skills_reactive import (
 )
 
 _MARGIN = 1e-3
-_SHORTCUT_MAX_ITER = 100
+_SHORTCUT_MAX_ITER = 220
 _ABS_MARGIN = 1e-6
 _COLD_SOLVE_DISCOUNT = 0.6
 
@@ -34,9 +35,13 @@ class PolicyShortcutConfig:
     do_det_modes: bool = True
     do_skill_modes: bool = True
     do_det_chains: bool = True
-    chain_window: Optional[int] = 2
+    do_skill_crossing_seams: bool = True
+    do_full_rollout_xmode: bool = True
+    full_rollout_xmode_rollouts: int = 2
+    full_rollout_xmode_iters: int = 350
+    chain_window: Optional[int] = None
     modes_per_round: Optional[int] = None
-    chain_heads_per_round: Optional[int] = 1
+    chain_heads_per_round: Optional[int] = None
     seed: int = 0
 
 def _copy_state(st: State, mode: Mode) -> State:
@@ -58,6 +63,27 @@ def _config_path_cost(env, qs: Sequence) -> float:
     """
     return float(sum(env.config_cost(a, b) for a, b in zip(qs, qs[1:])))
 
+def _sum_robot_length(env, states: Sequence[State]) -> float:
+    """Total per-robot Euclidean path length (breaks ties for non-bottleneck arms under max cost)."""
+    if len(states) < 2:
+        return 0.0
+    total = 0.0
+    for a, b in zip(states, states[1:]):
+        for ri in range(len(env.robots)):
+            total += float(np.linalg.norm(b.q[ri] - a.q[ri]))
+    return total
+
+def _leg_improved(env, old_states: Sequence[State], new_states: Sequence[State]) -> bool:
+    """Lexicographic improvement check: accept if composite cost drops OR ties while
+    total per-robot Euclidean path length strictly shrinks (eliminates idle-arm wandering)."""
+    old_c = _leg_cost(env, old_states)
+    new_c = _leg_cost(env, new_states)
+    if new_c < old_c - _ABS_MARGIN:
+        return True
+    if new_c <= old_c + _ABS_MARGIN:
+        return _sum_robot_length(env, new_states) < _sum_robot_length(env, old_states) - 1e-3
+    return False
+
 def _leg_cost(env, states: Sequence[State]) -> float:
     """
     Cost of one proposal, measured so that the two sides of an accept test are comparable. max +
@@ -76,8 +102,19 @@ def _leg_cost(env, states: Sequence[State]) -> float:
 
 def _path_is_collision_free(env, qs: Sequence, mode: Mode) -> bool:
     """Validate shortcut waypoints as well as the open intervals between them"""
-    if not all(env.is_collision_free(q, mode) for q in qs):
+    if not qs:
+        return True
+    if hasattr(env, "batch_is_collision_free"):
+        q_arr = np.asarray([q.state() for q in qs], dtype=np.float64)
+        if not bool(np.all(env.batch_is_collision_free(q_arr, mode))):
+            return False
+    elif not all(env.is_collision_free(q, mode) for q in qs):
         return False
+    if len(qs) < 2:
+        return True
+    if hasattr(env, "batch_is_edge_collision_free"):
+        edges = [(a, b, mode) for a, b in zip(qs, qs[1:])]
+        return bool(np.all(env.batch_is_edge_collision_free(edges, include_endpoints=False)))
     return all(env.is_edge_collision_free(a, b, mode) for a, b in zip(qs, qs[1:]))
 
 def _polyline_length(path: np.ndarray) -> float:
@@ -162,16 +199,18 @@ def _interp_resolution(planner) -> float:
     return float(getattr(planner.config, "shortcutting_interpolation_resolution", 0.1))
 
 def shortcut_states(env, states: List[State],
-                    interpolation_resolution: float = 0.1) -> List[State]:
-    """Shortcut one policy leg, with the shortcutter the rest of the codebase already uses"""
+                    interpolation_resolution: float = 0.1,
+                    deadline: Optional[float] = None) -> List[State]:
+    """Shortcut one policy leg using the fast batched shortcutter"""
     with contextlib.redirect_stdout(io.StringIO()):
-        shortcut, _ = shortcutting.robot_mode_shortcut(
+        shortcut, _ = shortcutting_new.robot_mode_shortcut(
             env, states,
-
             max_iter=_SHORTCUT_MAX_ITER,
             resolution=env.collision_resolution,
             tolerance=env.collision_tolerance,
             interpolation_resolution=interpolation_resolution,
+            deadline=deadline,
+            verbose=False,
         )
         return shortcutting.remove_interpolated_nodes(shortcut, tolerance=1e-5)
 
@@ -227,13 +266,11 @@ def improve_det_mode(roadmap: ReactiveRoadmap, mdp: ReactiveMDP, mode: Mode,
         if len(chain) < 3:
             continue
         states = [nodes[i].state for i in chain]
-        shortcut = shortcut_states(env, states, _interp_resolution(planner))
+        shortcut = shortcut_states(env, states, _interp_resolution(planner), deadline=deadline)
         if len(shortcut) < 2:
             continue
 
-        old = _leg_cost(env, states)
-        new = _leg_cost(env, shortcut)
-        if new >= old - _ABS_MARGIN:
+        if not _leg_improved(env, states, shortcut):
             continue
 
         added += insert_chain(planner, mode, nodes[chain[0]], nodes[chain[-1]], shortcut)
@@ -241,17 +278,32 @@ def improve_det_mode(roadmap: ReactiveRoadmap, mdp: ReactiveMDP, mode: Mode,
 
 def det_chain_heads(roadmap: ReactiveRoadmap, mdp: ReactiveMDP) -> List[Mode]:
     """
-    Deterministic modes a cross-seam rollout can START in, i.e. those with at least one det -> det
-    seam leaving them
+    Maximal on-policy deterministic chain heads: modes inside the active policy envelope
+    that have a det -> det transition leaving them and are NOT themselves preceded by
+    another on-policy det mode (i.e. start mode + every det mode right after a skill exit).
+    Falls back to all det -> det sources when start V is infinite.
     """
     skill = set(roadmap.skill_modes)
-    heads = []
+    envelope = (
+        set(mdp.policy_reachable_modes())
+        if np.isfinite(mdp.get_start_cost_to_go())
+        else set(mdp.V_det.keys())
+    )
+    det_sources = set()
+    det_targets = set()
     for src, dst in roadmap.seams:
         if src in skill or dst in skill:
             continue
-        if src in mdp.V_det and dst in mdp.V_det and src not in heads:
-            heads.append(src)
-    return heads
+        if src in mdp.V_det and dst in mdp.V_det:
+            if src in envelope and dst in envelope:
+                det_sources.add(src)
+                det_targets.add(dst)
+    # Prefer maximal heads (entered from start or from a skill mode)
+    maximal = [m for m in roadmap.modes if m in det_sources and m not in det_targets]
+    if maximal:
+        return maximal
+    # Fallback: preserve deterministic order over all on-policy det sources
+    return [m for m in roadmap.modes if m in det_sources]
 
 class ChainRollout:
     """One forward rollout of pi_det across a run of deterministic modes"""
@@ -386,7 +438,8 @@ def inject_chain(planner, env, rollout: ChainRollout, states: Sequence[State]) -
             first = seed_b
             continue
 
-        assert env.is_transition(leg[-1].q, mode), "shortcut moved a goal-constrained robot"
+        if not env.is_transition(leg[-1].q, mode):
+            return added
         n, new_exit = insert_chain_open(planner, mode, first, leg)
         added += n
         if new_exit is None:
@@ -427,15 +480,457 @@ def improve_det_chain(roadmap: ReactiveRoadmap, mdp: ReactiveMDP, head: Mode,
 
         if rollout is None or not rollout.seams:
             continue
-        shortcut = shortcut_states(env, rollout.states, _interp_resolution(planner))
+        shortcut = shortcut_states(env, rollout.states, _interp_resolution(planner), deadline=deadline)
         if len(shortcut) < 2:
             continue
 
-        old = _leg_cost(env, rollout.states)
-        new = _leg_cost(env, shortcut)
-        if new >= old - _ABS_MARGIN:
+        if not _leg_improved(env, rollout.states, shortcut):
             continue
         added += inject_chain(planner, env, rollout, shortcut)
+    return added
+
+
+def improve_skill_crossing_seams(
+    roadmap: ReactiveRoadmap,
+    mdp: ReactiveMDP,
+    cfg: PolicyShortcutConfig,
+    deadline: Optional[float] = None,
+) -> int:
+    """Cross-skill-boundary seam alignment for DET -> SKILL -> DET triples.
+
+    When an inactive robot keeps the same task across (m_prev -> m_skill -> m_next),
+    Phase-A seams often force it to detour out to a random 7-DoF pose at the skill entry
+    and back again after the skill exits. This operator synthesizes monotonic chord
+    seams (stay-put or linear interpolation between m_prev entry and m_next target) for
+    the constant-task inactive robot(s), inserts the entry seam into m_prev, injects a
+    subdivided chord into m_skill's inactive roadmap, and lets Bellman VI choose it only
+    where collision-free across all stochastic skill branches.
+    """
+    from .rrt_skills_reactive import inactive_step_radius, inactive_robot_slices
+
+    env, planner = roadmap.env, roadmap.planner
+    if planner is None or not np.isfinite(mdp.get_start_cost_to_go()):
+        return 0
+    envelope = set(mdp.policy_reachable_modes())
+    skill_set = set(roadmap.skill_modes)
+    q_tmpl = env.get_start_pos()
+    step_r = max(0.15, float(inactive_step_radius(roadmap.config, env)))
+    added = 0
+
+    for m_prev in [m for m in roadmap.modes if m in envelope and m not in skill_set and m in mdp.pi_det]:
+        if deadline is not None and time.time() > deadline:
+            break
+        entries = [v for v in det_entry_nodes(env, roadmap, mdp, m_prev) if np.isfinite(mdp.V_det[m_prev][v])]
+        if not entries:
+            continue
+        nodes_prev = mdp.det_nodes[m_prev]
+        # Take the best-value on-policy entry of m_prev
+        start_idx = min(entries, key=lambda v: float(mdp.V_det[m_prev][v]))
+        chain_prev = policy_chain(mdp, m_prev, start_idx)
+        if not chain_prev:
+            continue
+        last_prev = chain_prev[-1]
+        child_sk = mdp.det_exit[m_prev].get(last_prev)
+        if child_sk is None or child_sk.state.mode not in skill_set:
+            continue
+        m_skill = child_sk.state.mode
+        graph = roadmap.inactive_roadmaps.get(m_skill)
+        if graph is None or graph.n_vertices == 0 or len(graph.indices) == 0:
+            continue
+        if m_skill not in mdp.pi_skill:
+            continue
+
+        # Identify nominal downstream det mode m_next reached after m_skill exits
+        tasks_sk = roadmap.mode_active_tasks(m_skill)
+        if len(tasks_sk) != 1:
+            continue
+        nature = roadmap.nature_sets.get(tasks_sk[0].name)
+        if nature is None or not nature.exits:
+            continue
+        # Find successor mode in envelope
+        m_next = None
+        for src, dst in roadmap.seams:
+            if src == m_skill and dst in envelope and dst not in skill_set and dst in mdp.V_det:
+                m_next = dst
+                break
+        if m_next is None:
+            continue
+
+        # Constant-task inactive robots across m_prev -> m_skill -> m_next
+        inact_robots = list(graph.robots)
+        const_robots = [
+            r for r in inact_robots
+            if (
+                m_prev.task_ids[env.robots.index(r)]
+                == m_skill.task_ids[env.robots.index(r)]
+                == m_next.task_ids[env.robots.index(r)]
+            )
+        ]
+        if not const_robots:
+            continue
+
+        q_start_full = np.asarray(nodes_prev[start_idx].state.q.state(), dtype=np.float64)
+        q_seam_orig = np.asarray(child_sk.state.q.state(), dtype=np.float64)
+
+        # Target inactive pose in m_next: follow m_next's best exit (or task goal!)
+        q_target_full = q_start_full.copy()
+        best_next_v = int(np.argmin(mdp.V_det[m_next]))
+        if np.isfinite(mdp.V_det[m_next][best_next_v]):
+            ch_nxt = policy_chain(mdp, m_next, best_next_v)
+            if ch_nxt:
+                q_target_full = np.asarray(
+                    mdp.det_nodes[m_next][ch_nxt[-1]].state.q.state(), dtype=np.float64
+                )
+
+        # Check if original seam actually detours for any constant-task inactive robot
+        cur_detour = 0.0
+        for r in const_robots:
+            sl = env.robot_idx[r]
+            d_direct = float(np.linalg.norm(q_target_full[sl] - q_start_full[sl]))
+            d_via = float(
+                np.linalg.norm(q_seam_orig[sl] - q_start_full[sl])
+                + np.linalg.norm(q_target_full[sl] - q_seam_orig[sl])
+            )
+            cur_detour += max(0.0, d_via - d_direct)
+        if cur_detour < 0.25:
+            continue
+
+        # Nominal skill exit active config (for checking downstream connectivity into m_next)
+        exit_q_act = next(iter(nature.exits.values()))
+        act_idx = np.asarray(
+            [j for r in tasks_sk[0].robots for j in env.robot_idx[r]], dtype=int
+        )
+        free_inact, _ = inactive_feasibility(env, m_skill, graph.robots, graph.indices)
+
+        # Try monotonic chord entry/exit fractions for constant-task inactive robots
+        for alpha_in, alpha_out in ((0.0, 0.0), (0.0, 0.50), (0.35, 0.75), (0.50, 1.0)):
+            if deadline is not None and time.time() > deadline:
+                break
+            q_seam = q_seam_orig.copy()
+            q_out = q_seam_orig.copy()
+            for r in const_robots:
+                sl = env.robot_idx[r]
+                q_seam[sl] = (1.0 - alpha_in) * q_start_full[sl] + alpha_in * q_target_full[sl]
+                q_out[sl] = (1.0 - alpha_out) * q_start_full[sl] + alpha_out * q_target_full[sl]
+
+            q_seam_cfg = q_tmpl.from_flat(q_seam)
+            if not (env.is_collision_free(q_seam_cfg, m_prev) and env.is_collision_free(q_seam_cfg, m_skill)):
+                continue
+            if not env.is_transition(q_seam_cfg, m_prev):
+                continue
+            if not env.is_edge_collision_free(nodes_prev[start_idx].state.q, q_seam_cfg, m_prev):
+                continue
+
+            # Build subdivided inactive chord across m_skill from q_seam[inact] -> q_out[inact]
+            v_in = q_seam[graph.indices]
+            v_out = q_out[graph.indices]
+            dist_inact = float(np.linalg.norm(v_out - v_in))
+            n_sub = max(1, int(np.ceil(dist_inact / step_r)))
+            chord_pts = [
+                v_in + (k / n_sub) * (v_out - v_in) for k in range(n_sub + 1)
+            ]
+            if not all(free_inact(pt) for pt in chord_pts):
+                continue
+
+            # Materialize the smooth seam in m_prev + twin in m_skill + inactive chord in graph
+            n_ins, new_exit = insert_chain_open(
+                planner, m_prev, nodes_prev[start_idx],
+                [nodes_prev[start_idx].state, State(q_seam_cfg, m_prev)],
+            )
+            if new_exit is None:
+                continue
+            twin = Node(State(q_tmpl.from_flat(q_seam), m_skill), parent=new_exit)
+            twin.cost_to_parent = 0.0
+            twin.cost = new_exit.cost
+            new_exit.children.append(twin)
+            planner.tree.subtrees[m_skill].add_node(twin)
+            planner._roadmap_add_node(twin, m_skill, is_skill=True)
+            added += n_ins + 1
+
+            n_iv = int(add_inactive_vertices(
+                env, graph, chord_pts, roadmap.config,
+                k_connect=roadmap.config.inactive_k_max,
+            ))
+            added += n_iv
+
+            # Also seed exit point into m_next if directly connectable to m_next's target!
+            q_exit_full = q_out.copy()
+            q_exit_full[act_idx] = exit_q_act
+            q_exit_cfg = q_tmpl.from_flat(q_exit_full)
+            if env.is_collision_free(q_exit_cfg, m_next):
+                target_node = mdp.det_nodes[m_next][ch_nxt[-1]] if ch_nxt else None
+                if target_node is not None and env.is_edge_collision_free(
+                    q_exit_cfg, target_node.state.q, m_next
+                ):
+                    nx_node = Node(State(q_exit_cfg, m_next), parent=twin)
+                    nx_node.cost_to_parent = 0.0
+                    nx_node.cost = twin.cost
+                    twin.children.append(nx_node)
+                    planner.tree.subtrees[m_next].add_node(nx_node)
+                    planner._roadmap_add_node(nx_node, m_next, is_skill=False)
+                    planner._add_roadmap_edge(
+                        nx_node, target_node,
+                        env.config_cost(nx_node.state.q, target_node.state.q),
+                        kind="geometric",
+                    )
+                    added += 2
+            break  # one clean cross-skill chord per (m_prev, m_skill) per round
+    return added
+
+
+def _fold_full_rollout_into_roadmap(
+    roadmap: ReactiveRoadmap,
+    mdp: ReactiveMDP,
+    shortcut_path: Sequence[State],
+) -> int:
+    """Fold a cross-mode shortcutted full trajectory (containing both DET and SKILL legs)
+    back into the ReactiveRoadmap (planner tree/roadmap + skill inactive_roadmaps).
+
+    Every DET leg is validated and added to planner.tree & roadmap; every shifted DET->DET
+    or DET->SKILL seam gets a valid transition twin; every SKILL leg's smoothed inactive-robot
+    waypoints are injected into `inactive_roadmaps[mode]` (subdivided to `inactive_step_radius`).
+    Stochastic safety across ALL skill branches is subsequently certified by `ReactiveMDP.solve()`.
+    """
+    env, planner = roadmap.env, roadmap.planner
+    if planner is None or len(shortcut_path) < 2:
+        return 0
+
+    # Map mode.task_ids -> canonical Mode instance already in roadmap.modes
+    canon = {tuple(m.task_ids): m for m in roadmap.modes}
+    skill_set = set(roadmap.skill_modes)
+    q_tmpl = env.get_start_pos()
+
+    legs = split_on_mode_change(shortcut_path)
+    if len(legs) < 2:
+        return 0
+
+    def _nearest_det_node(mode: Mode, q_arr: np.ndarray, tol: float = 1e-4) -> Optional[Node]:
+        nodes = mdp.det_nodes.get(mode)
+        if not nodes:
+            return None
+        qs = np.asarray([n.state.q.state() for n in nodes], dtype=np.float64)
+        dists = np.linalg.norm(qs - q_arr[None, :], axis=1)
+        idx = int(np.argmin(dists))
+        if float(dists[idx]) <= tol:
+            return nodes[idx]
+        return None
+
+    added = 0
+    prev_anchor: Optional[Node] = None  # last materialized node in previous mode
+
+    for leg_i, raw_leg in enumerate(legs):
+        m = canon.get(tuple(raw_leg[0].mode.task_ids))
+        if m is None or m not in planner.tree.subtrees:
+            prev_anchor = None
+            continue
+        is_sk = m in skill_set
+
+        # Deduplicate near-identical consecutive states inside this leg
+        leg: List[State] = [raw_leg[0]]
+        for st in raw_leg[1:]:
+            if not np.allclose(st.q.state(), leg[-1].q.state(), atol=1e-6):
+                leg.append(st)
+
+        if not is_sk:
+            # --- Deterministic mode leg ---
+            q_first = np.asarray(leg[0].q.state(), dtype=np.float64)
+            q_last = np.asarray(leg[-1].q.state(), dtype=np.float64)
+
+            # Anchor entry node in `m`
+            if leg_i == 0 and m == env.get_start_mode():
+                entry_node = planner.tree.root
+            elif prev_anchor is not None and prev_anchor.state.mode == m:
+                entry_node = prev_anchor
+            else:
+                entry_node = _nearest_det_node(m, q_first, tol=1e-3)
+                if entry_node is None and prev_anchor is not None:
+                    # Synthesize entry node from previous mode's exit
+                    if env.is_collision_free(leg[0].q, m):
+                        entry_node = Node(State(q_tmpl.from_flat(q_first), m), parent=prev_anchor)
+                        entry_node.cost_to_parent = 0.0
+                        entry_node.cost = prev_anchor.cost
+                        prev_anchor.children.append(entry_node)
+                        planner.tree.subtrees[m].add_node(entry_node)
+                        planner._roadmap_add_node(entry_node, m, is_skill=False)
+                        added += 1
+            if entry_node is None:
+                prev_anchor = None
+                continue
+
+            # If this leg has multiple waypoints, validate & insert the chain
+            if len(leg) == 1:
+                exit_node = entry_node
+            else:
+                # Check if exit already matches an existing det node (e.g. terminal)
+                existing_end = _nearest_det_node(m, q_last, tol=1e-4)
+                if existing_end is not None and leg_i + 1 == len(legs):
+                    added += insert_chain(planner, m, entry_node, existing_end, leg)
+                    exit_node = existing_end
+                else:
+                    # Validate transition if exiting into another mode
+                    if leg_i + 1 < len(legs) and not env.is_transition(leg[-1].q, m):
+                        prev_anchor = None
+                        continue
+                    n_ins, exit_node = insert_chain_open(planner, m, entry_node, leg)
+                    if exit_node is None:
+                        prev_anchor = None
+                        continue
+                    added += n_ins
+
+            # Connect exit_node to existing nearby det nodes in `m` if terminal or last leg
+            if env.done(exit_node.state.q, m):
+                if exit_node not in planner.terminal_nodes:
+                    planner.terminal_nodes.append(exit_node)
+
+            # Synthesize transition twin into next mode (DET or SKILL)
+            if leg_i + 1 < len(legs):
+                m_next = canon.get(tuple(legs[leg_i + 1][0].mode.task_ids))
+                if m_next is not None and m_next in planner.tree.subtrees:
+                    q_seam = np.asarray(exit_node.state.q.state(), dtype=np.float64)
+                    q_seam_cfg = q_tmpl.from_flat(q_seam)
+                    if env.is_collision_free(q_seam_cfg, m_next):
+                        twin = Node(State(q_seam_cfg, m_next), parent=exit_node)
+                        twin.cost_to_parent = 0.0
+                        twin.cost = exit_node.cost
+                        exit_node.children.append(twin)
+                        planner.tree.subtrees[m_next].add_node(twin)
+                        planner._roadmap_add_node(twin, m_next, is_skill=(m_next in skill_set))
+                        added += 1
+                        prev_anchor = twin
+                    else:
+                        prev_anchor = None
+                else:
+                    prev_anchor = None
+            else:
+                prev_anchor = exit_node
+        else:
+            # --- Skill mode leg: selectively fold smoothed inactive-robot corridor into
+            # inactive_roadmaps[m], respecting a tight vertex cap so VI stays fast! ---
+            graph = roadmap.inactive_roadmaps.get(m)
+            v_cap = min(
+                getattr(graph, "max_vertices", None) or 999999,
+                int(getattr(roadmap.config, "inactive_densify_cap", 380) or 380),
+            ) if graph is not None else 0
+            if graph is not None and graph.n_vertices > 0 and len(graph.indices) > 0 and graph.n_vertices < v_cap:
+                pts_all = [np.asarray(st.q.state(), dtype=np.float64)[graph.indices] for st in leg]
+                # Only inject if the leg moves meaningfully (avoids adding duplicate stationary points)
+                leg_disp = sum(
+                    float(np.linalg.norm(pts_all[k + 1] - pts_all[k]))
+                    for k in range(len(pts_all) - 1)
+                )
+                if leg_disp > 0.15:
+                    if len(pts_all) > 6:
+                        pick_idx = sorted(set(
+                            [0, len(pts_all) - 1]
+                            + [int(round(f * (len(pts_all) - 1))) for f in np.linspace(0.0, 1.0, 6)]
+                        ))
+                        pts_inject = [pts_all[idx] for idx in pick_idx]
+                    else:
+                        pts_inject = pts_all
+                    n_iv = int(add_inactive_vertices(
+                        env, graph, pts_inject, roadmap.config,
+                        k_connect=roadmap.config.inactive_k_max,
+                    ))
+                    added += n_iv
+
+            # Also seed the skill exit twin into the next mode if DET so the new inactive exit connects!
+            if leg_i + 1 < len(legs) and prev_anchor is not None:
+                m_next = canon.get(tuple(legs[leg_i + 1][0].mode.task_ids))
+                if m_next is not None and m_next in planner.tree.subtrees and m_next not in skill_set:
+                    q_exit_sk = np.asarray(legs[leg_i + 1][0].q.state(), dtype=np.float64)
+                    q_exit_cfg = q_tmpl.from_flat(q_exit_sk)
+                    if env.is_collision_free(q_exit_cfg, m_next):
+                        nx_twin = Node(State(q_exit_cfg, m_next), parent=prev_anchor)
+                        nx_twin.cost_to_parent = 0.0
+                        nx_twin.cost = prev_anchor.cost
+                        prev_anchor.children.append(nx_twin)
+                        planner.tree.subtrees[m_next].add_node(nx_twin)
+                        planner._roadmap_add_node(nx_twin, m_next, is_skill=False)
+                        added += 1
+                        prev_anchor = nx_twin
+                    else:
+                        prev_anchor = None
+                else:
+                    prev_anchor = None
+            else:
+                prev_anchor = None
+
+    return added
+
+
+def improve_full_rollout_xmode(
+    roadmap: ReactiveRoadmap,
+    mdp: ReactiveMDP,
+    cfg: PolicyShortcutConfig,
+    rng,
+    deadline: Optional[float] = None,
+) -> int:
+    """Full-rollout skill-pinned cross-mode shortcutting.
+
+    1. Samples `cfg.full_rollout_xmode_rollouts` on-policy closed-loop rollouts.
+    2. Runs `robot_mode_shortcut` (with `run_choice='longest', robot_choice='round_robin'`)
+       over the ENTIRE multi-mode trajectory (DET + SKILL modes together!). Active skill
+       robots are automatically frozen by `constant_task_runs`, while inactive robots are
+       shortcut freely RIGHT THROUGH skill modes and across all intermediate mode seams!
+    3. Folds improved DET legs, shifted seams, and smoothed SKILL inactive corridors back
+       into `ReactiveRoadmap`, leaving global multi-branch safety certification to `ReactiveMDP`.
+    """
+    from .reactive_policy import ReactiveExecutor
+
+    env, planner = roadmap.env, roadmap.planner
+    if planner is None or not np.isfinite(mdp.get_start_cost_to_go()):
+        return 0
+
+    ex = ReactiveExecutor(mdp, shortcut_iters=0)
+    # Collect all rollouts BEFORE mutating roadmap/inactive_roadmaps (keeps mdp.V_skill shapes exact!)
+    rollouts = []
+    for _ in range(max(1, int(cfg.full_rollout_xmode_rollouts))):
+        if deadline is not None and time.time() > deadline:
+            break
+        res = ex.run()
+        if res.reached_goal and len(res.path) >= 4:
+            rollouts.append(res.path)
+
+    added = 0
+    for rpath in rollouts:
+        if deadline is not None and time.time() > deadline:
+            break
+
+        # Compress dense interpolated non-skill waypoints while keeping skill micro-steps intact!
+        compact: List[State] = [rpath[0]]
+        for st in rpath[1:]:
+            if st.mode != compact[-1].mode:
+                compact.append(st)
+            elif getattr(st, "is_skill_waypoint", False) or getattr(compact[-1], "is_skill_waypoint", False):
+                compact.append(st)
+            elif not np.allclose(st.q.state(), compact[-1].q.state(), atol=1e-6):
+                compact.append(st)
+
+        old_sum = _sum_robot_length(env, compact)
+        old_cost = _leg_cost(env, compact)
+
+        sc_dl = min(deadline, time.time() + 1.2) if deadline is not None else (time.time() + 1.2)
+        with contextlib.redirect_stdout(io.StringIO()):
+            sc, _ = shortcutting_new.robot_mode_shortcut(
+                env,
+                compact,
+                max_iter=int(cfg.full_rollout_xmode_iters),
+                resolution=env.collision_resolution,
+                tolerance=env.collision_tolerance,
+                robot_choice="round_robin",
+                run_choice="longest",
+                interpolation_resolution=0.12,
+                deadline=sc_dl,
+                verbose=False,
+            )
+            sc = shortcutting.remove_interpolated_nodes(sc, tolerance=1e-5)
+
+        if len(sc) < 2:
+            continue
+        new_sum = _sum_robot_length(env, sc)
+        new_cost = _leg_cost(env, sc)
+        if new_cost <= old_cost + 1e-4 and (new_cost < old_cost - 1e-3 or new_sum < old_sum - 0.05):
+            added += _fold_full_rollout_into_roadmap(roadmap, mdp, sc)
     return added
 
 def rollout_skill_indices(mdp: ReactiveMDP, mode: Mode, v0: int, rng) -> List[int]:
@@ -443,10 +938,14 @@ def rollout_skill_indices(mdp: ReactiveMDP, mode: Mode, v0: int, rng) -> List[in
     _, nature, _ = mdp._mode_nature(mode)
     pi = mdp.pi_skill[mode]
     v = int(v0)
+    if v < 0 or v >= pi.shape[0]:
+        return []
     visited = [v]
     for nu in sample_kernel_trajectory(nature, rng):
+        if v < 0 or v >= pi.shape[0] or nu < 0 or nu >= pi.shape[1]:
+            break
         nxt = int(pi[v, nu])
-        if nxt < 0:
+        if nxt < 0 or nxt >= pi.shape[0]:
             break
         v = nxt
         visited.append(v)
@@ -464,6 +963,8 @@ def straighten(env, graph, path: np.ndarray, rng) -> np.ndarray:
     if n < 3:
         return path
     free, _ = inactive_feasibility(env, graph.mode, graph.robots, graph.indices)
+    has_batch = hasattr(env, "batch_is_collision_free")
+    template = np.asarray(env.get_start_pos().state(), dtype=np.float64) if has_batch else None
     path = np.array(path, dtype=np.float64, copy=True)
 
     for _ in range(4 * n):
@@ -473,7 +974,14 @@ def straighten(env, graph, path: np.ndarray, rng) -> np.ndarray:
         if np.linalg.norm(path[j] - path[i]) >= _polyline_length(path[i: j + 1]) - 1e-9:
             continue
         chord = path[i] + np.linspace(0.0, 1.0, j - i + 1)[:, None] * (path[j] - path[i])
-        if all(free(q) for q in chord[1:-1]):
+        inner = chord[1:-1]
+        if has_batch:
+            full = np.tile(template, (len(inner), 1))
+            full[:, graph.indices] = inner
+            ok = bool(np.all(env.batch_is_collision_free(full, graph.mode, robots=graph.robots)))
+        else:
+            ok = all(free(q) for q in inner)
+        if ok:
             path[i: j + 1] = chord
     return path
 
@@ -490,11 +998,14 @@ def improve_skill_mode(roadmap: ReactiveRoadmap, mdp: ReactiveMDP, mode: Mode,
     if mode not in mdp.pi_skill:
         return 0
 
-    entries = list(dict.fromkeys(int(v) for v in graph.seeds.get("entry", [])))
+    n_pi = min(graph.n_vertices, mdp.pi_skill[mode].shape[0])
+    if n_pi <= 0:
+        return 0
+    entries = list(dict.fromkeys(int(v) for v in graph.seeds.get("entry", []) if 0 <= int(v) < n_pi))
     starts = _rotate_starts(roadmap, ("skill", mode), entries, cfg.n_starts)
     extra = max(0, cfg.n_starts - len(starts))
     if extra:
-        uniform = rng.integers(0, graph.n_vertices, size=extra)
+        uniform = rng.integers(0, n_pi, size=extra)
         starts = list(dict.fromkeys(starts + [int(v) for v in uniform]))[:cfg.n_starts]
     proposals: List[np.ndarray] = []
     for v0 in starts:
@@ -528,7 +1039,7 @@ def iterative_policy_shortcut(
     mdp_config = mdp_config or ReactiveMDPConfig()
     rng = _persistent_rng(roadmap, "_shortcut_rng", cfg.seed)
 
-    def solve(previous: Optional[ReactiveMDP]) -> ReactiveMDP:
+    def solve(previous: Optional[ReactiveMDP], dirty_modes: Optional[set] = None) -> ReactiveMDP:
         mdp = ReactiveMDP(roadmap, mdp_config)
         if previous is not None:
             mdp._edge_cache = previous._edge_cache
@@ -536,7 +1047,8 @@ def iterative_policy_shortcut(
             mdp._exit_edge_cache = previous._exit_edge_cache
             mdp._exit_choice = previous._exit_choice
             mdp._state_cc_cache = previous._state_cc_cache
-        return mdp.solve()
+            mdp._swept_edge_cache = previous._swept_edge_cache
+        return mdp.solve(dirty_modes=dirty_modes, previous=previous)
 
     history: List[Dict] = []
     mdp = solve(previous)
@@ -556,10 +1068,15 @@ def iterative_policy_shortcut(
             break
         t0 = time.time()
         added = 0
+        dirty_modes: set = set()
         improve_deadline = None
         if deadline is not None:
             reserve = float(mdp.stats.get("solve_time", 0.0))
             improve_deadline = deadline - reserve * (_COLD_SOLVE_DISCOUNT if k == 1 else 1.0)
+
+        # Compute the active policy envelope BEFORE any operator mutates inactive_roadmaps
+        # (prevents stale mdp.pi_skill shape mismatch when new inactive vertices are added).
+        envelope = mdp.policy_reachable_modes() if np.isfinite(mdp.get_start_cost_to_go()) else []
 
         if cfg.do_det_chains:
             _np_state = np.random.get_state()
@@ -569,11 +1086,24 @@ def iterative_policy_shortcut(
             for head in heads:
                 if improve_deadline is not None and time.time() > improve_deadline:
                     break
-                added += improve_det_chain(roadmap, mdp, head, cfg, chain_rng,
-                                          deadline=improve_deadline)
+                n_ch = improve_det_chain(roadmap, mdp, head, cfg, chain_rng,
+                                         deadline=improve_deadline)
+                if n_ch:
+                    added += n_ch
+                    dirty_modes = None  # chain can span multiple downstream modes
             np.random.set_state(_np_state)
 
-        order = list(roadmap.modes)
+        if cfg.do_skill_crossing_seams:
+            n_skc = improve_skill_crossing_seams(
+                roadmap, mdp, cfg, deadline=improve_deadline
+            )
+            if n_skc:
+                added += n_skc
+                dirty_modes = None
+
+        # Focus shortcutting strictly on the LAO* active policy envelope when finite
+        # (avoids wasting 40%+ wall time on off-policy / dead-end modes!)
+        order = envelope if envelope else list(roadmap.modes)
         swept = 0
         n_sweep = (len(order) if cfg.modes_per_round is None
                    else min(len(order), max(1, cfg.modes_per_round)))
@@ -581,14 +1111,30 @@ def iterative_policy_shortcut(
             if improve_deadline is not None and time.time() > improve_deadline:
                 break
             mode = order[(sweep_start + j) % len(order)]
+            n_m = 0
             if mode in roadmap.skill_modes:
                 if cfg.do_skill_modes:
-                    added += improve_skill_mode(roadmap, mdp, mode, cfg, rng)
+                    n_m = improve_skill_mode(roadmap, mdp, mode, cfg, rng)
             elif cfg.do_det_modes:
-                added += improve_det_mode(roadmap, mdp, mode, cfg, rng, deadline=improve_deadline)
+                n_m = improve_det_mode(roadmap, mdp, mode, cfg, rng, deadline=improve_deadline)
+            if n_m:
+                added += n_m
+                if dirty_modes is not None:
+                    dirty_modes.add(mode)
             swept += 1
         sweep_start = (sweep_start + swept) % max(1, len(order))
         roadmap._shortcut_sweep_start = sweep_start
+
+        if cfg.do_full_rollout_xmode and (improve_deadline is None or time.time() < improve_deadline):
+            _np_state2 = np.random.get_state()
+            n_fxm = improve_full_rollout_xmode(
+                roadmap, mdp, cfg, rng, deadline=improve_deadline
+            )
+            np.random.set_state(_np_state2)
+            if n_fxm:
+                added += n_fxm
+                dirty_modes = None
+
         improve_time = time.time() - t0
 
         if added == 0 and swept == 0:
@@ -602,9 +1148,9 @@ def iterative_policy_shortcut(
             continue
 
         v_old = mdp.get_start_cost_to_go()
-        if cfg.do_det_chains:
+        if cfg.do_det_chains or cfg.do_skill_crossing_seams or cfg.do_full_rollout_xmode:
             roadmap._extract_mode_transitions()
-        mdp = solve(mdp)
+        mdp = solve(mdp, dirty_modes=dirty_modes)
         history.append(_snapshot(k, mdp, added, improve_time + carried_improve))
         carried_improve = 0.0
 
