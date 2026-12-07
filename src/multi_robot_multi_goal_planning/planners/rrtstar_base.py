@@ -677,6 +677,8 @@ class BaseRRTConfig:
     goal_set_coupled_focus: bool = False  # enable coupled-chain corridor focus, orphan bridge & midpoint detours
     goal_set_pair_swap: bool = False  # also probe joint 2-consecutive-task IK swaps on the same robot
     goal_set_bottleneck_dp: bool = False  # focus IK swaps surgically on bottleneck robot(s) via exact Viterbi DP
+    shortcut_dag_compact: bool = False  # elastic progress-space DAG schedule compaction inside ShortcutAllocator
+    shortcut_dag_compact_budget_s: float = 0.35  # per-chunk wall-clock budget for elastic DAG compaction
 
 
 class BaseRRTstar(BasePlanner):

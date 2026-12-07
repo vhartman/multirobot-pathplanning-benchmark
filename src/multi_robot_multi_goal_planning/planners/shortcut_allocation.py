@@ -44,8 +44,10 @@ from .shortcutting import (
     remove_interpolated_nodes,
     robot_mode_shortcut,
 )
+from .shortcutting_dag_compact import dag_compact_chunk
 
 DAMPED = "damped"
+DAG_COMPACT = "dag_compact"
 
 
 class ShortcutAllocator:
@@ -61,6 +63,17 @@ class ShortcutAllocator:
             self.ops = ["tree_compatible", "mechanism_compatible", "index_tree"]
         if config.shortcut_damped:
             self.ops.append(DAMPED)
+        if (
+            getattr(config, "shortcut_dag_compact", False)
+            and getattr(planner.env, "graph", None) is not None
+            and not planner.has_path_constraints
+            and len(planner.env.robots) >= 2
+            and DAG_COMPACT not in self.ops
+        ):
+            # Append after spatial + damped shortcutting so individual robot
+            # paths are straightened first, then DAG schedule serialization
+            # is compacted across modes.
+            self.ops.append(DAG_COMPACT)
         n = len(self.ops)
         self._expected = [None] * n  # expected rate of each operator; None: never run
         self._fresh = [None] * n  # its rate when it last ran first on a changed path
@@ -134,6 +147,22 @@ class ShortcutAllocator:
                 nonlinear_projection=config.nl_projection,
                 should_stop=planner._planning_expired)
             new_cost = path_cost(new_path, env.cost) if gain > 0 else cost
+        elif op == DAG_COMPACT:
+            base_bud = float(getattr(config, "shortcut_dag_compact_budget_s", 0.6))
+            # Scale budget gently for large multi-task DAGs (e.g. 40-target welding)
+            scale = max(1.0, min(2.5, len(env.tasks) / 25.0))
+            chunk_budget = base_bud * scale
+            if proposals:
+                chunk_budget = min(chunk_budget, 0.6 * scale)
+            new_path, gain = dag_compact_chunk(
+                env,
+                path,
+                budget_s=chunk_budget,
+                resolution=env.collision_resolution,
+                tolerance=env.collision_tolerance,
+                should_stop=planner._planning_expired,
+            )
+            new_cost = (cost - gain) if gain > 0 else cost
         else:
             new_path, result = robot_mode_shortcut(
                 env, path, proposals or config.shortcut_chunk, run_choice=op,
@@ -197,5 +226,27 @@ class ShortcutAllocator:
                     planner.constraint_provider if planner.has_path_constraints else None,
                     should_stop=planner._planning_expired,
                 )
+            # Ensure any newly-discovered parallel DAG modes exist in planner.trees
+            newly_added_modes = []
+            if planner.trees:
+                tree_type = type(next(iter(planner.trees.values())))
+                for st in to_insert:
+                    if st.mode not in planner.trees:
+                        if hasattr(planner, "_mode_entry_q"):
+                            planner._mode_entry_q[st.mode] = st.q
+                        planner.add_tree(st.mode, tree_type)
+                        if hasattr(planner.trees[st.mode], "connected"):
+                            planner.trees[st.mode].connected = True
+                        newly_added_modes.append(st.mode)
             planner.tree_extension(to_insert)  # once per session
+            # Only expose newly registered modes that actually received nodes in subtree
+            for nm in newly_added_modes:
+                tr = planner.trees.get(nm)
+                if tr is not None and len(tr.subtree) > 0:
+                    if nm not in planner.modes:
+                        planner.modes.append(nm)
+                else:
+                    planner.trees.pop(nm, None)
+                    if hasattr(planner, "_mode_entry_q"):
+                        planner._mode_entry_q.pop(nm, None)
             self.stats["reinsert_s"] += time.perf_counter() - t0
