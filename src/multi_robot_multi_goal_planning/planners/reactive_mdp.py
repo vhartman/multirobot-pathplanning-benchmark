@@ -12,6 +12,334 @@ from multi_robot_multi_goal_planning.problems.core.configuration import (
 )
 from multi_robot_multi_goal_planning.problems.planning_env import Mode
 
+try:
+    import numba as _numba
+    _HAS_NUMBA = True
+except Exception:
+    _numba = None
+    _HAS_NUMBA = False
+
+
+if _HAS_NUMBA:
+    @_numba.njit(cache=True)
+    def _bellman_vi_numba(
+        n_v: int,
+        n_nu: int,
+        row_ptr: np.ndarray,
+        col_dst: np.ndarray,
+        edge_sI: np.ndarray,
+        edge_mI: np.ndarray,
+        k_ptr: np.ndarray,
+        k_next: np.ndarray,
+        k_prob: np.ndarray,
+        k_mA: np.ndarray,
+        k_sA: np.ndarray,
+        order_rev: np.ndarray,
+        blocked: np.ndarray,
+        exit_values: np.ndarray,
+        inh_v: np.ndarray,
+        inh_vals: np.ndarray,
+        blk_keys: np.ndarray,
+        is_sum: bool,
+        is_time: bool,
+        w: float,
+        duration: float,
+        dist_wt: float,
+        smooth_wt: float,
+        progress_first: bool,
+        vi_tie_tol: float,
+        vi_tol: float,
+        max_sweeps: int,
+    ):
+        # Store V_T / pi_T as (n_nu, n_v) so every nature slice V_T[nx, :] is
+        # L1-cache-contiguous across vertices (eliminates strided column misses).
+        V_T = np.zeros((n_nu, n_v), dtype=np.float64)
+        pi_T = np.full((n_nu, n_v), -1, dtype=np.int64)
+        exit_T = np.ascontiguousarray(exit_values.T)
+        blk_T = np.ascontiguousarray(blocked.T)
+        n_blk = len(blk_keys)
+        n_inh = len(inh_v)
+
+        for oi in range(n_nu):
+            nu = order_rev[oi]
+            ks = k_ptr[nu]
+            ke = k_ptr[nu + 1]
+            blk_row = blk_T[nu]
+            exit_row = exit_T[nu]
+            v_out = V_T[nu]
+            pi_out = pi_T[nu]
+
+            for v in range(n_v):
+                if blk_row[v]:
+                    v_out[v] = np.inf
+                    pi_out[v] = -1
+                    continue
+
+                es = row_ptr[v]
+                ee = row_ptr[v + 1]
+                best_q = np.inf
+                best_dst = -1
+                best_gi = np.inf
+                best_onw = np.inf
+
+                for e in range(es, ee):
+                    if n_blk > 0:
+                        key = e * n_nu + nu
+                        lo_b = 0
+                        hi_b = n_blk - 1
+                        is_blk = False
+                        while lo_b <= hi_b:
+                            mid_b = (lo_b + hi_b) >> 1
+                            kv = blk_keys[mid_b]
+                            if kv == key:
+                                is_blk = True
+                                break
+                            elif kv < key:
+                                lo_b = mid_b + 1
+                            else:
+                                hi_b = mid_b - 1
+                        if is_blk:
+                            continue
+
+                    dst_v = col_dst[e]
+                    sI = edge_sI[e]
+                    mI = edge_mI[e]
+                    smooth_pen = smooth_wt * mI * mI if is_time else 0.0
+                    q_val = 0.0
+                    onw_exp = 0.0
+                    for ki in range(ks, ke):
+                        nx = k_next[ki]
+                        p = k_prob[ki]
+                        onward = exit_row[dst_v] if nx < 0 else V_T[nx, dst_v]
+                        if not np.isfinite(onward):
+                            q_val = np.inf
+                            break
+                        if is_sum:
+                            g = sI + k_sA[ki]
+                        else:
+                            mA = k_mA[ki]
+                            mx = mI if mI >= mA else mA
+                            g = mx + w * (sI + k_sA[ki])
+                        if is_time:
+                            g = g * dist_wt + smooth_pen + duration
+                        q_val += p * (g + onward)
+                        onw_exp += p * onward
+
+                    if not np.isfinite(q_val):
+                        continue
+                    gi = sI if is_sum else mI
+                    if not np.isfinite(best_q):
+                        best_q = q_val
+                        best_dst = dst_v
+                        best_gi = gi
+                        best_onw = onw_exp
+                    else:
+                        tol = 1e-12 + vi_tie_tol * abs(best_q)
+                        if q_val < best_q - tol:
+                            best_q = q_val
+                            best_dst = dst_v
+                            best_gi = gi
+                            best_onw = onw_exp
+                        elif q_val <= best_q + tol:
+                            better = False
+                            if progress_first:
+                                if onw_exp < best_onw - 1e-9:
+                                    better = True
+                                elif abs(onw_exp - best_onw) <= 1e-9:
+                                    if gi < best_gi - 1e-12 or (abs(gi - best_gi) <= 1e-12 and q_val < best_q):
+                                        better = True
+                            else:
+                                if gi < best_gi - 1e-12 or (abs(gi - best_gi) <= 1e-12 and q_val < best_q):
+                                    better = True
+                            if better:
+                                best_q = q_val
+                                best_dst = dst_v
+                                best_gi = gi
+                                best_onw = onw_exp
+
+                v_out[v] = best_q
+                pi_out[v] = best_dst if np.isfinite(best_q) else -1
+
+            for ii in range(n_inh):
+                iv = inh_v[ii]
+                if not blk_row[iv]:
+                    val_i = inh_vals[ii, nu]
+                    v_out[iv] = val_i
+                    pi_out[iv] = iv if np.isfinite(val_i) else -1
+
+        return np.ascontiguousarray(V_T.T), np.ascontiguousarray(pi_T.T), 1
+
+    @_numba.njit(cache=True)
+    def _bellman_vi_numba_cyclic(
+        n_v: int,
+        n_nu: int,
+        row_ptr: np.ndarray,
+        col_dst: np.ndarray,
+        edge_sI: np.ndarray,
+        edge_mI: np.ndarray,
+        k_ptr: np.ndarray,
+        k_next: np.ndarray,
+        k_prob: np.ndarray,
+        k_mA: np.ndarray,
+        k_sA: np.ndarray,
+        order_rev: np.ndarray,
+        blocked: np.ndarray,
+        exit_values: np.ndarray,
+        inh_v: np.ndarray,
+        inh_vals: np.ndarray,
+        blk_keys: np.ndarray,
+        is_sum: bool,
+        is_time: bool,
+        w: float,
+        duration: float,
+        dist_wt: float,
+        smooth_wt: float,
+        progress_first: bool,
+        vi_tie_tol: float,
+        vi_tol: float,
+        max_sweeps: int,
+    ):
+        V_T = np.zeros((n_nu, n_v), dtype=np.float64)
+        pi_T = np.full((n_nu, n_v), -1, dtype=np.int64)
+        exit_T = np.ascontiguousarray(exit_values.T)
+        blk_T = np.ascontiguousarray(blocked.T)
+        prev_col = np.empty(n_v, dtype=np.float64)
+        n_blk = len(blk_keys)
+        n_inh = len(inh_v)
+        n_iters = 0
+
+        for _ in range(max_sweeps):
+            delta = 0.0
+            for oi in range(n_nu):
+                nu = order_rev[oi]
+                v_out = V_T[nu]
+                pi_out = pi_T[nu]
+                blk_row = blk_T[nu]
+                exit_row = exit_T[nu]
+                for v in range(n_v):
+                    prev_col[v] = v_out[v]
+                ks = k_ptr[nu]
+                ke = k_ptr[nu + 1]
+                for v in range(n_v):
+                    if blk_row[v]:
+                        v_out[v] = np.inf
+                        pi_out[v] = -1
+                        continue
+
+                    es = row_ptr[v]
+                    ee = row_ptr[v + 1]
+                    best_q = np.inf
+                    best_dst = -1
+                    best_gi = np.inf
+                    best_onw = np.inf
+
+                    for e in range(es, ee):
+                        if n_blk > 0:
+                            key = e * n_nu + nu
+                            lo_b = 0
+                            hi_b = n_blk - 1
+                            is_blk = False
+                            while lo_b <= hi_b:
+                                mid_b = (lo_b + hi_b) >> 1
+                                kv = blk_keys[mid_b]
+                                if kv == key:
+                                    is_blk = True
+                                    break
+                                elif kv < key:
+                                    lo_b = mid_b + 1
+                                else:
+                                    hi_b = mid_b - 1
+                            if is_blk:
+                                continue
+
+                        dst_v = col_dst[e]
+                        sI = edge_sI[e]
+                        mI = edge_mI[e]
+                        smooth_pen = smooth_wt * mI * mI if is_time else 0.0
+                        q_val = 0.0
+                        onw_exp = 0.0
+                        for ki in range(ks, ke):
+                            nx = k_next[ki]
+                            p = k_prob[ki]
+                            onward = exit_row[dst_v] if nx < 0 else V_T[nx, dst_v]
+                            if not np.isfinite(onward):
+                                q_val = np.inf
+                                break
+                            if is_sum:
+                                g = sI + k_sA[ki]
+                            else:
+                                mA = k_mA[ki]
+                                mx = mI if mI >= mA else mA
+                                g = mx + w * (sI + k_sA[ki])
+                            if is_time:
+                                g = g * dist_wt + smooth_pen + duration
+                            q_val += p * (g + onward)
+                            onw_exp += p * onward
+
+                        if not np.isfinite(q_val):
+                            continue
+                        gi = sI if is_sum else mI
+                        if not np.isfinite(best_q):
+                            best_q = q_val
+                            best_dst = dst_v
+                            best_gi = gi
+                            best_onw = onw_exp
+                        else:
+                            tol = 1e-12 + vi_tie_tol * abs(best_q)
+                            if q_val < best_q - tol:
+                                best_q = q_val
+                                best_dst = dst_v
+                                best_gi = gi
+                                best_onw = onw_exp
+                            elif q_val <= best_q + tol:
+                                better = False
+                                if progress_first:
+                                    if onw_exp < best_onw - 1e-9:
+                                        better = True
+                                    elif abs(onw_exp - best_onw) <= 1e-9:
+                                        if gi < best_gi - 1e-12 or (abs(gi - best_gi) <= 1e-12 and q_val < best_q):
+                                            better = True
+                                else:
+                                    if gi < best_gi - 1e-12 or (abs(gi - best_gi) <= 1e-12 and q_val < best_q):
+                                        better = True
+                                if better:
+                                    best_q = q_val
+                                    best_dst = dst_v
+                                    best_gi = gi
+                                    best_onw = onw_exp
+
+                    v_out[v] = best_q
+                    pi_out[v] = best_dst if np.isfinite(best_q) else -1
+
+                for ii in range(n_inh):
+                    iv = inh_v[ii]
+                    if not blk_row[iv]:
+                        val_i = inh_vals[ii, nu]
+                        v_out[iv] = val_i
+                        pi_out[iv] = iv if np.isfinite(val_i) else -1
+
+                for v in range(n_v):
+                    fn = np.isfinite(v_out[v])
+                    fo = np.isfinite(prev_col[v])
+                    if fn != fo:
+                        delta = np.inf
+                    elif fn:
+                        diff = abs(v_out[v] - prev_col[v])
+                        if diff > delta:
+                            delta = diff
+
+            n_iters += 1
+            if delta < vi_tol:
+                break
+
+        return np.ascontiguousarray(V_T.T), np.ascontiguousarray(pi_T.T), n_iters
+
+from multi_robot_multi_goal_planning.problems.core.configuration import (
+    batch_config_cost,
+    _batch_config_cost_impl,
+)
+from multi_robot_multi_goal_planning.problems.planning_env import Mode
+
 from .rrt_skills_reactive import (
     DONE,
     ReactiveRoadmap,
@@ -183,37 +511,127 @@ class ReactiveMDP:
                 return dst
         return None
 
-    def solve(self) -> "ReactiveMDP":
+    def _useful_modes(self) -> set:
+        """Prune unreachable and dead-end modes that cannot lie on any start->terminal path."""
+        modes = set(self.roadmap.modes)
+        if not modes:
+            return modes
+        adj = {m: [] for m in modes}
+        radj = {m: [] for m in modes}
+        for src, dst in self.roadmap.seams:
+            if src in modes and dst in modes:
+                adj[src].append(dst)
+                radj[dst].append(src)
+
+        start_mode = self.env.get_start_mode()
+        fwd = set()
+        if start_mode in modes:
+            q = deque([start_mode])
+            fwd.add(start_mode)
+            while q:
+                u = q.popleft()
+                for v in adj[u]:
+                    if v not in fwd:
+                        fwd.add(v)
+                        q.append(v)
+        else:
+            fwd = set(modes)
+
+        terminals = [m for m in fwd if self.env.is_terminal_mode(m)]
+        if not terminals:
+            return fwd
+        bwd = set(terminals)
+        q = deque(terminals)
+        while q:
+            u = q.popleft()
+            for v in radj[u]:
+                if v in fwd and v not in bwd:
+                    bwd.add(v)
+                    q.append(v)
+        return bwd
+
+    def _ancestors_of(self, seeds: set, useful: set) -> set:
+        """All modes in ``useful`` that can reach any mode in ``seeds`` (inclusive)."""
+        radj = {m: [] for m in useful}
+        for src, dst in self.roadmap.seams:
+            if src in useful and dst in useful:
+                radj[dst].append(src)
+        dirty = {m for m in seeds if m in useful}
+        q = deque(dirty)
+        while q:
+            u = q.popleft()
+            for p in radj[u]:
+                if p not in dirty:
+                    dirty.add(p)
+                    q.append(p)
+        return dirty
+
+    def copy_cached_solutions_from(self, previous: "ReactiveMDP", keep_modes: set) -> None:
+        """Reuse already-solved mode solutions for modes unaffected by incremental edits."""
+        for mode in keep_modes:
+            if mode in previous.V_det:
+                self.det_nodes[mode] = previous.det_nodes[mode]
+                self.det_pos[mode] = previous.det_pos[mode]
+                self.V_det[mode] = previous.V_det[mode]
+                self.pi_det[mode] = previous.pi_det[mode]
+                self.det_boundary[mode] = previous.det_boundary[mode]
+                self.det_exit[mode] = previous.det_exit[mode]
+                if mode in previous._connect_cache:
+                    self._connect_cache[mode] = previous._connect_cache[mode]
+            elif mode in previous.V_skill:
+                self.V_skill[mode] = previous.V_skill[mode]
+                self.pi_skill[mode] = previous.pi_skill[mode]
+                self.blocked[mode] = previous.blocked[mode]
+                self.exit_values[mode] = previous.exit_values[mode]
+                self.inherited[mode] = previous.inherited[mode]
+                if hasattr(previous, "inherited_modes") and mode in previous.inherited_modes:
+                    if not hasattr(self, "inherited_modes"):
+                        self.inherited_modes = {}
+                    self.inherited_modes[mode] = previous.inherited_modes[mode]
+
+    def solve(self, dirty_modes: Optional[set] = None,
+              previous: Optional["ReactiveMDP"] = None) -> "ReactiveMDP":
         """
         Solves the global MDP backwards from terminal goals to the start mode. Sweeps modes in reverse
         topological order, calling exact backward Dijkstra for deterministic modes and backward
-        expectimax for skill modes
+        expectimax for skill modes.
+
+        When ``previous`` and ``dirty_modes`` are provided, reuses solutions for all modes that do
+        not depend on ``dirty_modes``.
         """
         t0 = time.time()
         self._check_memory_budget()
-        useful = set(self.roadmap.modes)
-        self.stats["n_modes_total"] = len(useful)
-        self.stats["n_modes_solved"] = len(useful)
-        for mode in reversed(self._topological_mode_order()):
-            if mode not in useful:
+        useful = self._useful_modes()
+        self.stats["n_modes_total"] = len(self.roadmap.modes)
 
+        to_solve = useful
+        if previous is not None and dirty_modes is not None:
+            # Any mode newly added or missing from previous must also be solved
+            missing = {
+                m for m in useful
+                if (m in self.roadmap.skill_modes and m not in previous.V_skill)
+                or (m not in self.roadmap.skill_modes and m not in previous.V_det)
+            }
+            seeds = set(dirty_modes) | missing
+            to_solve = self._ancestors_of(seeds, useful)
+            keep = useful - to_solve
+            self.copy_cached_solutions_from(previous, keep)
+            for m in to_solve:
+                self._connect_cache.pop(m, None)
+
+        self.stats["n_modes_solved"] = len(to_solve)
+        for mode in reversed(self._topological_mode_order(useful)):
+            if mode not in to_solve:
                 continue
             if mode in self.roadmap.skill_modes:
-
-                for _ in range(max(0, self.config.exit_repair_rounds) + 1):
-                    self._solve_skill(mode)
-                    if not self.config.exit_repair_rounds or not self.config.validate_exit_edges:
-                        break
-                    _tr = time.perf_counter()
+                self._solve_skill(mode)
+                if self.config.exit_repair_rounds and self.config.validate_exit_edges:
                     tasks, nature, active_idx = self._mode_nature(mode)
                     graph = self.roadmap.inactive_roadmaps[mode]
-                    changed = self._repair_policy_exits(mode, tasks, graph, nature, active_idx)
-                    self.stats["t_exit_repair"] = (
-                        self.stats.get("t_exit_repair", 0.0) + (time.perf_counter() - _tr))
-                    if not changed:
-                        break
-                    self.stats["n_exit_repair_rounds"] = (
-                        self.stats.get("n_exit_repair_rounds", 0) + 1)
+                    for _ in range(self.config.exit_repair_rounds):
+                        if self._repair_policy_exits(mode, tasks, graph, nature, active_idx) == 0:
+                            break
+                        self._solve_skill(mode)
             else:
                 _td = time.perf_counter()
                 self._solve_deterministic(mode)
@@ -263,15 +681,17 @@ class ReactiveMDP:
             pass
         return None
 
-    def _topological_mode_order(self) -> List[Mode]:
-        """Computes a topological ordering of all modes from start to terminal goals"""
-        successors = {m: [] for m in self.roadmap.modes}
-        indegree = {m: 0 for m in self.roadmap.modes}
+    def _topological_mode_order(self, subset: Optional[set] = None) -> List[Mode]:
+        """Computes a topological ordering of modes from start to terminal goals"""
+        modes_list = (list(self.roadmap.modes) if subset is None
+                      else [m for m in self.roadmap.modes if m in subset])
+        successors = {m: [] for m in modes_list}
+        indegree = {m: 0 for m in modes_list}
         for src, dst in self.roadmap.seams:
             if src in successors and dst in indegree:
                 successors[src].append(dst)
                 indegree[dst] += 1
-        queue = deque([m for m in self.roadmap.modes if indegree[m] == 0])
+        queue = deque([m for m in modes_list if indegree[m] == 0])
         order = []
         while queue:
             mode = queue.popleft()
@@ -280,14 +700,13 @@ class ReactiveMDP:
                 indegree[nxt] -= 1
                 if indegree[nxt] == 0:
                     queue.append(nxt)
-        if len(order) != len(self.roadmap.modes):
-
-            stuck = [m for m in self.roadmap.modes if m not in set(order)]
+        if len(order) != len(modes_list):
+            stuck = [m for m in modes_list if m not in set(order)]
             residual = [(a.task_ids, b.task_ids) for a, b in self.roadmap.seams
                         if a in stuck and b in stuck]
             raise RuntimeError(
                 f"mode graph is not a DAG; the backward sweep needs one. "
-                f"{len(stuck)} of {len(self.roadmap.modes)} modes are in the cycle: "
+                f"{len(stuck)} of {len(modes_list)} modes are in the cycle: "
                 f"{[m.task_ids for m in stuck[:12]]}; seams among them: {residual[:20]}")
         return order
 
@@ -443,6 +862,102 @@ class ReactiveMDP:
         """evaluate_connection_cost over a whole set of configurations. Deliberately still a loop"""
         return np.array([self.evaluate_connection_cost(q, mode, validate)[0] for q in configs])
 
+    def evaluate_connection_costs(self, configs: np.ndarray, mode: Mode,
+                                  validate: bool = True) -> np.ndarray:
+        """Vectorized batch evaluation of connection cost-to-go into a deterministic mode."""
+        n = len(configs)
+        if n == 0:
+            return np.zeros(0, dtype=np.float64)
+        if mode not in self.V_det:
+            return np.full(n, np.inf, dtype=np.float64)
+
+        node_q, values, reachable = self._connect_table(mode)
+        if len(reachable) == 0:
+            return np.full(n, np.inf, dtype=np.float64)
+
+        configs = np.asarray(configs, dtype=np.float64)
+        out = np.full(n, np.inf, dtype=np.float64)
+
+        # 1) Batch state collision check for all uncached configs (SIMD in CoMotion)
+        _t0 = time.perf_counter()
+        qbytes = [q.tobytes() for q in configs]
+        free_mask = np.zeros(n, dtype=bool)
+        uncached_idx = []
+        for idx, qb in enumerate(qbytes):
+            cached = self._state_cc_cache.get((mode, qb))
+            if cached is None:
+                uncached_idx.append(idx)
+            else:
+                free_mask[idx] = cached
+                self.stats["n_connect_state_cc_cached"] = (
+                    self.stats.get("n_connect_state_cc_cached", 0) + 1)
+        if uncached_idx:
+            if hasattr(self.env, "batch_is_collision_free"):
+                res = self.env.batch_is_collision_free(configs[uncached_idx], mode)
+            else:
+                self.env.set_to_mode(mode)
+                res = np.asarray(
+                    [bool(self.env.is_collision_free_np(configs[i], mode, set_mode=False))
+                     for i in uncached_idx], dtype=bool)
+            for idx, ok in zip(uncached_idx, res):
+                ok_b = bool(ok)
+                self._state_cc_cache[(mode, qbytes[idx])] = ok_b
+                free_mask[idx] = ok_b
+        self.stats["n_connect_calls"] = self.stats.get("n_connect_calls", 0) + n
+        self.stats["t_connect_state_cc"] = (
+            self.stats.get("t_connect_state_cc", 0.0) + (time.perf_counter() - _t0))
+
+        alive_idx = np.nonzero(free_mask)[0]
+        if len(alive_idx) == 0:
+            return out
+
+        # Map reachable node id -> position in node_q / values for O(1) proved lookup
+        reach_pos = {int(r): p for p, r in enumerate(reachable)}
+
+        need_idx = []
+        for idx in alive_idx:
+            proved = self._exit_choice.get((mode, qbytes[idx]))
+            if proved is not None:
+                if proved >= 0:
+                    pos = reach_pos.get(int(proved))
+                    if pos is not None:
+                        out[idx] = float(
+                            self._cost_from_diff(configs[idx:idx + 1] - node_q[pos:pos + 1])[0]
+                            + values[pos]
+                        )
+                        continue
+                else:
+                    # Proved blocked
+                    continue
+            need_idx.append(idx)
+
+        if not need_idx:
+            return out
+
+        need_arr = np.asarray(need_idx, dtype=int)
+        n_nodes = len(reachable)
+        # Chunked vectorized cost evaluation (keeps memory bounded while eliminating Python loop)
+        chunk_rows = max(1, 200_000 // max(1, n_nodes * max(1, configs.shape[1])))
+        for start in range(0, len(need_arr), chunk_rows):
+            sub = need_arr[start:start + chunk_rows]
+            sub_q = configs[sub]  # (B, D)
+            # diff: (B, M, D) -> flatten to (B*M, D) for _cost_from_diff
+            diff = (sub_q[:, None, :] - node_q[None, :, :]).reshape(-1, configs.shape[1])
+            geo_cost = self._cost_from_diff(diff).reshape(len(sub), n_nodes)
+            total_cost = geo_cost + values[None, :]
+            cands = self._connect_candidates(geo_cost, total_cost)
+            if not validate:
+                best_c = cands[:, 0]
+                out[sub] = total_cost[np.arange(len(sub)), best_c]
+            else:
+                for row_i, orig_idx in enumerate(sub):
+                    c_val, node = self._first_free_candidate(
+                        configs[orig_idx], mode, cands[row_i],
+                        total_cost[row_i], reachable, validate=True)
+                    self._exit_choice[(mode, qbytes[orig_idx])] = int(node)
+                    out[orig_idx] = c_val
+        return out
+
     def _solve_deterministic(self, mode: Mode):
         """Computes exact cost-to-go and policy for a deterministic mode using backward Dijkstra"""
         subtree = self.roadmap.planner.tree.subtrees[mode]
@@ -578,9 +1093,13 @@ class ReactiveMDP:
                 rep[g] = nu
 
         ref = self._compose_full_config(graph, new_idx, active_idx, nature.configs[int(rep[0])])
-        blocked_v = np.asarray(
-            [not env.is_collision_free_for_robot(inactive_robots_, q, mode, set_mode=False)
-             for q in ref])
+        has_batch = hasattr(env, "batch_is_collision_free")
+        if has_batch:
+            blocked_v = ~env.batch_is_collision_free(ref, mode, robots=inactive_robots_)
+        else:
+            blocked_v = np.asarray(
+                [not env.is_collision_free_for_robot(inactive_robots_, q, mode, set_mode=False)
+                 for q in ref], dtype=bool)
         free[blocked_v, :] = False
         n_checks = len(new_idx)
 
@@ -595,7 +1114,6 @@ class ReactiveMDP:
         self.stats["broadphase_on"] = self.stats.get("broadphase_on", 0) + int(use_broadphase)
 
         if use_broadphase:
-
             i_pos = np.empty((len(new_idx), len(i_frames), 3))
             for k, q in enumerate(ref):
                 i_pos[k] = frame_positions(env, i_frames, q)
@@ -609,22 +1127,36 @@ class ReactiveMDP:
 
         alive = np.nonzero(~blocked_v)[0]
         if use_broadphase:
-
             alive_flat = np.ascontiguousarray(i_pos[alive].reshape(-1, 3))
             alive_sq = np.einsum("ij,ij->i", alive_flat, alive_flat)
             n_i = len(i_frames)
             pair_reach2_flat = np.tile(pair_reach2, (len(alive), 1)) if len(alive) else pair_reach2
-        probe = ref[0].copy()
-        n_pruned = 0
+
+        # Batch-check active robot self/env collisions across all n_groups in one call
+        active_probes = np.tile(ref[0], (n_groups, 1))
         for g in range(n_groups):
-            active_q = nature.configs[int(rep[g])]
-            probe[active_idx] = active_q
-            n_checks += 1
-            if not env.is_collision_free_for_robot(active_robots, probe, mode, set_mode=False):
+            active_probes[g, active_idx] = nature.configs[int(rep[g])]
+        if has_batch:
+            active_free = env.batch_is_collision_free(active_probes, mode, robots=active_robots)
+        else:
+            active_free = np.asarray(
+                [env.is_collision_free_for_robot(active_robots, active_probes[g], mode, set_mode=False)
+                 for g in range(n_groups)], dtype=bool)
+        n_checks += n_groups
+
+        n_pruned = 0
+        # Collect primary probe (candidate_k, g) pairs across ALL groups for a single SIMD batch call
+        batch_rows = []
+        batch_k = []
+        batch_g = []
+        extra_probes_by_g = {}
+        for g in range(n_groups):
+            if not active_free[g]:
                 free[:, g] = False
                 continue
+            if len(alive) == 0:
+                continue
             if use_broadphase:
-
                 ap = a_pos[g]
                 d2 = (alive_sq[:, None]
                       + np.einsum("ij,ij->i", ap, ap)[None, :]
@@ -637,26 +1169,64 @@ class ReactiveMDP:
             if len(candidates) == 0:
                 continue
 
-            probes = [active_q]
+            active_q = nature.configs[int(rep[g])]
+            configs = self._compose_full_config(graph, new_idx[candidates], active_idx, active_q)
+            batch_rows.append(configs)
+            batch_k.append(candidates)
+            batch_g.append(np.full(len(candidates), g, dtype=int))
+
             if self.config.mask_bin_samples > 1 and nature.samples is not None:
                 extra = np.asarray(nature.samples[int(rep[g])], dtype=np.float64)
-                probes += [extra[j] for j in range(1, min(len(extra),
-                                                         self.config.mask_bin_samples))]
+                if len(extra) > 1:
+                    extra_probes_by_g[g] = extra[1:min(len(extra), self.config.mask_bin_samples)]
 
-            survivors = candidates
-            for probe_q in probes:
-                if len(survivors) == 0:
-                    break
-                configs = self._compose_full_config(graph, new_idx[survivors], active_idx, probe_q)
-                still = []
-                for i, k in enumerate(survivors):
-                    if env.is_collision_free_np(configs[i], mode, set_mode=False):
-                        still.append(k)
-                    else:
-                        free[k, g] = False
-                n_checks += len(survivors)
-                survivors = np.asarray(still, dtype=int)
-            free[survivors, g] = True
+        if batch_rows:
+            all_configs = np.vstack(batch_rows)
+            all_k = np.concatenate(batch_k)
+            all_g = np.concatenate(batch_g)
+            n_checks += len(all_configs)
+            if has_batch:
+                primary_ok = env.batch_is_collision_free(all_configs, mode)
+            else:
+                env.set_to_mode(mode)
+                primary_ok = np.asarray(
+                    [env.is_collision_free_np(q, mode, set_mode=False) for q in all_configs],
+                    dtype=bool)
+            free[all_k, all_g] = primary_ok
+
+            # Extra bin samples: only check surviving (k, g) pairs, batched across all groups
+            if extra_probes_by_g:
+                surv_mask = primary_ok
+                surv_k = all_k[surv_mask]
+                surv_g = all_g[surv_mask]
+                if len(surv_k):
+                    ex_rows = []
+                    ex_k = []
+                    ex_g = []
+                    for g, extra_arr in extra_probes_by_g.items():
+                        ks = surv_k[surv_g == g]
+                        if len(ks) == 0:
+                            continue
+                        for probe_q in extra_arr:
+                            ex_rows.append(
+                                self._compose_full_config(graph, new_idx[ks], active_idx, probe_q))
+                            ex_k.append(ks)
+                            ex_g.append(np.full(len(ks), g, dtype=int))
+                    if ex_rows:
+                        ex_configs = np.vstack(ex_rows)
+                        ex_k_arr = np.concatenate(ex_k)
+                        ex_g_arr = np.concatenate(ex_g)
+                        n_checks += len(ex_configs)
+                        if has_batch:
+                            ex_ok = env.batch_is_collision_free(ex_configs, mode)
+                        else:
+                            env.set_to_mode(mode)
+                            ex_ok = np.asarray(
+                                [env.is_collision_free_np(q, mode, set_mode=False)
+                                 for q in ex_configs], dtype=bool)
+                        bad = ~ex_ok
+                        if bad.any():
+                            free[ex_k_arr[bad], ex_g_arr[bad]] = False
 
         self.stats["n_collision_checks"] = self.stats.get("n_collision_checks", 0) + n_checks
         self.stats["n_broadphase_pruned"] = self.stats.get("n_broadphase_pruned", 0) + n_pruned
@@ -1023,60 +1593,94 @@ class ReactiveMDP:
         layered = kernel_is_layered(nature)
         max_sweeps = 1 if layered else self.config.vi_max_iters
         self.stats["vi_layered_modes"] = self.stats.get("vi_layered_modes", 0) + int(layered)
-        V = np.zeros((n_vertices, n_nature))
-        pi = np.full((n_vertices, n_nature), -1, dtype=int)
-        for _ in range(max_sweeps):
-            delta = 0.0
-            for nu in reversed(order):
-                previous_column = V[:, nu].copy() if max_sweeps > 1 else None
-                total = np.zeros(len(src))
-
+        if _HAS_NUMBA and self.config.use_numba_vi and n_vertices > 0 and n_nature > 0:
+            row_ptr = np.zeros(n_vertices + 1, dtype=np.int64)
+            for v_i, adjacent in enumerate(graph.adjacency):
+                deg = len(adjacent) + (1 if self.config.allow_wait else 0)
+                row_ptr[v_i + 1] = row_ptr[v_i] + deg
+            k_ptr = np.zeros(n_nature + 1, dtype=np.int64)
+            k_next_l, k_prob_l, k_mA_l, k_sA_l = [], [], [], []
+            for nu in range(n_nature):
                 for x, p in kernel[nu]:
-                    if x == DONE:
-                        onward = exit_values[:, nu]
-                    else:
-                        onward = V[:, x]
-                    m_A, s_A = chunk_costs[(nu, x)]
-                    if is_sum:
-                        np.add(s_I, s_A, out=geo_buf)
-                    else:
-                        np.maximum(m_I, m_A, out=geo_buf)
-                        geo_buf += w_sI
-                        geo_buf += w * s_A
-                    if is_time:
-                        geo_buf *= dist_wt
-                        geo_buf += duration
+                    k_next_l.append(-1 if x == DONE else int(x))
+                    k_prob_l.append(float(p))
+                    m_A_v, s_A_v = chunk_costs[(nu, x)]
+                    k_mA_l.append(m_A_v)
+                    k_sA_l.append(s_A_v)
+                k_ptr[nu + 1] = len(k_next_l)
+            inh_v = np.asarray(list(inherited.keys()), dtype=np.int64)
+            inh_vals = (
+                np.asarray([inherited[int(v)] for v in inh_v], dtype=np.float64)
+                if len(inh_v) else np.zeros((0, n_nature), dtype=np.float64)
+            )
+            fn = _bellman_vi_numba if max_sweeps == 1 else _bellman_vi_numba_cyclic
+            V, pi, n_iters = fn(
+                n_vertices, n_nature, row_ptr, np.ascontiguousarray(dst, dtype=np.int64),
+                np.ascontiguousarray(s_I, dtype=np.float64), np.ascontiguousarray(m_I, dtype=np.float64),
+                k_ptr, np.asarray(k_next_l, dtype=np.int64), np.asarray(k_prob_l, dtype=np.float64),
+                np.asarray(k_mA_l, dtype=np.float64), np.asarray(k_sA_l, dtype=np.float64),
+                np.asarray(list(reversed(order)), dtype=np.int64),
+                np.ascontiguousarray(blocked, dtype=np.bool_),
+                np.ascontiguousarray(exit_values, dtype=np.float64),
+                inh_v, inh_vals, np.empty(0, dtype=np.int64),
+                is_sum, is_time, float(w), float(duration), float(dist_wt), 0.0, False,
+                float(self.config.vi_tie_tol), float(self.config.vi_tol), int(max_sweeps),
+            )
+        else:
+            V = np.zeros((n_vertices, n_nature))
+            pi = np.full((n_vertices, n_nature), -1, dtype=int)
+            for _ in range(max_sweeps):
+                delta = 0.0
+                for nu in reversed(order):
+                    previous_column = V[:, nu].copy() if max_sweeps > 1 else None
+                    total = np.zeros(len(src))
 
-                    np.take(onward, dst, out=term_buf)
-                    term_buf += geo_buf
-                    term_buf *= p
-                    total += term_buf
+                    for x, p in kernel[nu]:
+                        if x == DONE:
+                            onward = exit_values[:, nu]
+                        else:
+                            onward = V[:, x]
+                        m_A, s_A = chunk_costs[(nu, x)]
+                        if is_sum:
+                            np.add(s_I, s_A, out=geo_buf)
+                        else:
+                            np.maximum(m_I, m_A, out=geo_buf)
+                            geo_buf += w_sI
+                            geo_buf += w * s_A
+                        if is_time:
+                            geo_buf *= dist_wt
+                            geo_buf += duration
 
-                column = np.full(n_vertices, np.inf)
-                np.minimum.at(column, src, total)
+                        np.take(onward, dst, out=term_buf)
+                        term_buf += geo_buf
+                        term_buf *= p
+                        total += term_buf
 
-                tol = 1e-12 + self.config.vi_tie_tol * np.abs(column[src])
-                tie = np.nonzero(total <= column[src] + tol)[0]
-                gi = s_I if is_sum else m_I
-                tie = tie[np.argsort(-gi[tie], kind="stable")]
-                choice = np.full(n_vertices, -1, dtype=int)
-                choice[src[tie]] = dst[tie]
+                    column = np.full(n_vertices, np.inf)
+                    np.minimum.at(column, src, total)
 
-                V[:, nu], pi[:, nu] = column, choice
-                V[blocked[:, nu], nu] = np.inf
+                    tol = 1e-12 + self.config.vi_tie_tol * np.abs(column[src])
+                    tie = np.nonzero(total <= column[src] + tol)[0]
+                    gi = s_I if is_sum else m_I
+                    tie = tie[np.argsort(-gi[tie], kind="stable")]
+                    choice = np.full(n_vertices, -1, dtype=int)
+                    choice[src[tie]] = dst[tie]
 
-                for v, values in inherited.items():
-                    if blocked[v, nu]:
-                        continue
-                    V[v, nu], pi[v, nu] = values[nu], v
-                pi[~np.isfinite(V[:, nu]), nu] = -1
+                    V[:, nu], pi[:, nu] = column, choice
+                    V[blocked[:, nu], nu] = np.inf
 
-                if previous_column is not None:
-                    delta = max(delta, self._value_delta(V[:, nu], previous_column))
+                    for v, values in inherited.items():
+                        if blocked[v, nu]:
+                            continue
+                        V[v, nu], pi[v, nu] = values[nu], v
+                    pi[~np.isfinite(V[:, nu]), nu] = -1
 
-            n_iters += 1
-            if delta < self.config.vi_tol:
-                break
+                    if previous_column is not None:
+                        delta = max(delta, self._value_delta(V[:, nu], previous_column))
+
+                n_iters += 1
+                if delta < self.config.vi_tol:
+                    break
 
         _t4 = time.perf_counter()
         self.stats["t_vi"] = self.stats.get("t_vi", 0.0) + (_t4 - _t3)
