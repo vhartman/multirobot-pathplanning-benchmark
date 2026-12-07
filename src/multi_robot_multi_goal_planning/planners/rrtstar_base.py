@@ -674,6 +674,9 @@ class BaseRRTConfig:
     goal_set_focus_trans_prob: float = 0.25  # share of focus samples targeting the exact alternative transition
     goal_set_orphan_bridge: bool = False  # bridge newly-reached alternative-goal roots across the next-mode chasm
     goal_set_bridge_polish: int = 0  # optional local shortcut proposals when an orphan-root bridge completes (0 = off)
+    goal_set_coupled_focus: bool = False  # enable coupled-chain corridor focus, orphan bridge & midpoint detours
+    goal_set_pair_swap: bool = False  # also probe joint 2-consecutive-task IK swaps on the same robot
+    goal_set_bottleneck_dp: bool = False  # focus IK swaps surgically on bottleneck robot(s) via exact Viterbi DP
 
 
 class BaseRRTstar(BasePlanner):
@@ -806,6 +809,8 @@ class BaseRRTstar(BasePlanner):
         self.home_pose_attempted_modes: set = set()
         self._mode_entry_q: Dict[Mode, Configuration] = {}
         self._mode_anchor_queue: Dict[Mode, List[Configuration]] = {}
+        self._mode_seeded_goal_indices: Dict[Mode, set[int]] = {}
+        self._stalled_backoff_threshold: Dict[Mode, int] = {}
         self.collision_free_sampler = make_collision_free_sampler(
             self.env,
             self.config,
@@ -1521,6 +1526,43 @@ class BaseRRTstar(BasePlanner):
 
         return self.collision_free_sampler.sample(mode, pinned)
 
+    def _ordered_goal_indices(self, task, mode: Mode, ref_q: Optional[Configuration] = None) -> List[int]:
+        """Rank GoalSet indices (GSB priority or distance to ref_q) with unseeded indices first."""
+        n_g = len(task.goal.goals)
+        seeded = self._mode_seeded_goal_indices.get(mode, set())
+        order: Optional[List[int]] = None
+        if self.goal_set_bounds is not None and self.config.goal_set_prior != "none":
+            entry_arr = None
+            if self.config.goal_set_entry_conditioned and not self.operation.init_sol:
+                eq = self._mode_entry_q.get(mode)
+                if eq is not None:
+                    entry_arr = eq.state()
+            w = (
+                self.goal_set_bounds.weights_for_task_conditioned(
+                    task, entry_arr, mode_id=mode.id
+                )
+                if entry_arr is not None
+                else self.goal_set_bounds.weights_for_task(task)
+            )
+            if w is not None and len(w) == n_g:
+                order = [int(idx_g) for idx_g in np.argsort(-w, kind="stable")]
+        if order is None:
+            if ref_q is not None:
+                ref_parts = np.concatenate(
+                    [ref_q[self.env.robots.index(r)] for r in task.robots]
+                )
+                order = sorted(
+                    range(n_g),
+                    key=lambda idx_g: float(
+                        np.linalg.norm(
+                            np.asarray(task.goal.goals[idx_g], dtype=float).reshape(-1) - ref_parts
+                        )
+                    ),
+                )
+            else:
+                order = list(range(n_g))
+        return [i for i in order if i not in seeded] + [i for i in order if i in seeded]
+
     def _sample_task_goal(self, task, mode: Mode) -> NDArray:
         if self.goal_set_bounds is not None and self.config.goal_set_prior != "none":
             entry_arr = None
@@ -1569,7 +1611,18 @@ class BaseRRTstar(BasePlanner):
                 return
 
             task = self.env.get_active_task(mode, next_ids)
-            goal = self._sample_task_goal(task, mode)
+            top_g_idx = None
+            if (
+                not self.operation.init_sol
+                and isinstance(task.goal, GoalSet)
+                and len(task.goal.goals) > 1
+                and len(self._mode_seeded_goal_indices.get(mode, ())) < len(task.goal.goals)
+            ):
+                ordered_top = self._ordered_goal_indices(task, mode, self._mode_entry_q.get(mode))
+                top_g_idx = ordered_top[failed_attempts % len(ordered_top)]
+                goal = np.asarray(task.goal.goals[top_g_idx], dtype=np.float64).reshape(-1)
+            else:
+                goal = self._sample_task_goal(task, mode)
             pinned = {}
             end_idx = 0
             for robot in task.robots:
@@ -1629,47 +1682,19 @@ class BaseRRTstar(BasePlanner):
                 separate_anchors = use_entry_anchor and self.config.transition_nodes >= 3
                 while anchor_queue:
                     anchor = anchor_queue.pop(0)
-                    if (
-                        self.goal_set_bounds is not None
-                        and self.config.goal_set_prior != "none"
-                        and isinstance(task.goal, GoalSet)
-                        and len(task.goal.goals) > 1
+                    is_multi_gs = isinstance(task.goal, GoalSet) and len(task.goal.goals) > 1
+                    if is_multi_gs and (
+                        (self.goal_set_bounds is not None and self.config.goal_set_prior != "none")
+                        or use_entry_anchor
                     ):
-                        entry_arr = None
-                        if self.config.goal_set_entry_conditioned and not self.operation.init_sol:
-                            eq = self._mode_entry_q.get(mode)
-                            if eq is not None:
-                                entry_arr = eq.state()
-                        w = (
-                            self.goal_set_bounds.weights_for_task_conditioned(
-                                task, entry_arr, mode_id=mode.id
-                            )
-                            if entry_arr is not None
-                            else self.goal_set_bounds.weights_for_task(task)
-                        )
-                        if w is not None and len(w) == len(task.goal.goals):
-                            order = np.argsort(-w, kind="stable")
-                            ordered_goals = [
-                                np.asarray(task.goal.goals[int(idx_g)], dtype=float).reshape(-1)
-                                for idx_g in order
-                            ]
-                        else:
-                            ordered_goals = [goal]
-                    elif (
-                        use_entry_anchor
-                        and isinstance(task.goal, GoalSet)
-                        and len(task.goal.goals) > 1
-                    ):
-                        ref_parts = np.concatenate(
-                            [anchor[self.env.robots.index(r)] for r in task.robots]
-                        )
-                        ordered_goals = sorted(
-                            (np.asarray(g, dtype=float).reshape(-1) for g in task.goal.goals),
-                            key=lambda g_vec: float(np.linalg.norm(g_vec - ref_parts)),
-                        )
+                        ordered_idx = self._ordered_goal_indices(task, mode, anchor)
+                        ordered_pairs = [
+                            (idx_g, np.asarray(task.goal.goals[idx_g], dtype=float).reshape(-1))
+                            for idx_g in ordered_idx
+                        ]
                     else:
-                        ordered_goals = [goal]
-                    for g_vec in ordered_goals:
+                        ordered_pairs = [(None, goal)]
+                    for g_idx, g_vec in ordered_pairs:
                         if self._planning_expired():
                             return None
                         g_pinned = {}
@@ -1718,6 +1743,8 @@ class BaseRRTstar(BasePlanner):
                         q = self._project_transition_seed(q, mode, g_pinned, constraints, next_ids=next_ids)
                         if (q is not None and self._collision_free(q, mode)
                                 and self._incoming_transition_valid(q, mode, next_ids)):
+                            if g_idx is not None:
+                                self._mode_seeded_goal_indices.setdefault(mode, set()).add(g_idx)
                             if not separate_anchors:
                                 anchor_queue.clear()
                             return q
@@ -1800,14 +1827,21 @@ class BaseRRTstar(BasePlanner):
                         else:
                             base_q = anchor_q
 
+                        chosen_g_idx = None
                         if isinstance(task.goal, GoalSet) and len(task.goal.goals) > 1:
-                            ref_parts = np.concatenate(
-                                [base_q[self.env.robots.index(r)] for r in task.robots]
-                            )
-                            best_g = min(
-                                (np.asarray(g, dtype=float).reshape(-1) for g in task.goal.goals),
-                                key=lambda g_vec: float(np.linalg.norm(g_vec - ref_parts)),
-                            )
+                            seeded = self._mode_seeded_goal_indices.get(mode, set())
+                            if len(seeded) < len(task.goal.goals):
+                                ordered_idx = self._ordered_goal_indices(task, mode, base_q)
+                                chosen_g_idx = ordered_idx[attempt_i % len(ordered_idx)]
+                                best_g = np.asarray(
+                                    task.goal.goals[chosen_g_idx], dtype=float
+                                ).reshape(-1)
+                            else:
+                                # All branches have been covered at least once; sample from
+                                # GSB prior (or uniform) to preserve PC + AO on nonlinear modes.
+                                best_g = np.asarray(
+                                    self._sample_task_goal(task, mode), dtype=float
+                                ).reshape(-1)
                             g_off = 0
                             g_pinned = {}
                             for robot in task.robots:
@@ -1829,6 +1863,10 @@ class BaseRRTstar(BasePlanner):
                             and self._collision_free(q_proj, mode)
                             and self._incoming_transition_valid(q_proj, mode, next_ids)
                         ):
+                            if chosen_g_idx is not None:
+                                self._mode_seeded_goal_indices.setdefault(mode, set()).add(
+                                    chosen_g_idx
+                                )
                             return q_proj
                     # If this nonlinear mode already has reachable transition root(s),
                     # do not fall back to uncertified global box sampling (which can
@@ -1853,7 +1891,8 @@ class BaseRRTstar(BasePlanner):
                 )
             q = self._sample_collision_free(mode, pinned, sample_constraints)
             if q is not None and self._incoming_transition_valid(q, mode, next_ids):
-                # self.env.show(False)
+                if top_g_idx is not None:
+                    self._mode_seeded_goal_indices.setdefault(mode, set()).add(top_g_idx)
                 return q
 
             failed_attempts += 1
@@ -2799,6 +2838,37 @@ class BaseRRTstar(BasePlanner):
                 deepest_frontier = self._deepest_frontier
                 shallow_frontier = self._shallow_frontier
                 non_frontier_list = self._non_frontier_list
+
+            # Adaptive frontier back-off for multi-IK dead-end entries: if a deepest
+            # frontier mode stalls (unconnected after >=120 nodes) and its parent mode
+            # has an active GoalSet with untried branches, allocate 35% of samples back
+            # to the parent mode and seed an untried branch so an alternate, manifold-
+            # connected entry root can be discovered.
+            if deepest_frontier and hasattr(self, "_add_transition_seed"):
+                for mf in deepest_frontier:
+                    tr_f = self.trees.get(mf)
+                    pm = mf.prev_mode
+                    if (
+                        tr_f is None
+                        or tr_f.connected
+                        or pm is None
+                        or pm not in self.trees
+                    ):
+                        continue
+                    n_f = len(tr_f.subtree) if getattr(tr_f, "order", 1) == 1 else len(tr_f.subtree_b)
+                    thresh = self._stalled_backoff_threshold.get(mf, 120)
+                    if n_f >= 120:
+                        next_c = self.env.get_valid_next_task_combinations(pm)
+                        if len(next_c) == 1:
+                            t_p = self.env.get_active_task(pm, next_c[0])
+                            if isinstance(t_p.goal, GoalSet) and len(t_p.goal.goals) > 1:
+                                if n_f >= thresh:
+                                    self._stalled_backoff_threshold[mf] = n_f + 120
+                                    seeded_p = self._mode_seeded_goal_indices.get(pm, set())
+                                    if len(seeded_p) < len(t_p.goal.goals):
+                                        self._add_transition_seed(pm)
+                                if random.random() < 0.35:
+                                    return pm
 
             p_frontier = self.config.frontier_mode_sampling_probability
             if not non_frontier_list or (frontier_list and random.random() < p_frontier):

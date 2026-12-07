@@ -59,11 +59,19 @@ class GoalSetFocusController:
         self.focus_trans_prob: float = float(cfg.goal_set_focus_trans_prob)
         self.orphan_bridge: bool = bool(cfg.goal_set_orphan_bridge)
         self.bridge_polish: int = int(cfg.goal_set_bridge_polish)
+        self.coupled_focus: bool = bool(getattr(cfg, "goal_set_coupled_focus", False))
+        self.pair_swap: bool = bool(getattr(cfg, "goal_set_pair_swap", False))
+        self.bottleneck_dp: bool = bool(getattr(cfg, "goal_set_bottleneck_dp", False))
 
         self._geom = getattr(self.env.cost, "joint_norm_geometry", None)
         self._is_euclid = bool(self._geom is not None and self._geom.metric == "euclidean")
         self._robot_idx = {r: np.asarray(self.env.robot_idx[r], dtype=int) for r in self.env.robots}
         self._home_q = self.env.get_start_pos().state().astype(np.float64, copy=False)
+        self._robot_scales: List[Optional[NDArray]] = [None] * len(self.env.robots)
+        if self._geom is not None and getattr(self._geom, "joint_scales", None) is not None:
+            full_s = self.env.cost.scale_vector(len(self._home_q))
+            for r_i, r_name in enumerate(self.env.robots):
+                self._robot_scales[r_i] = np.ascontiguousarray(full_s[self._robot_idx[r_name]])
 
         self._goalsets: Dict[int, List[NDArray]] = {}
         self._single_robot_tasks: Dict[int, int] = {}
@@ -95,8 +103,10 @@ class GoalSetFocusController:
             self.focus_prob > 0.0 or self.orphan_bridge
         )
 
-    def _dist(self, a: NDArray, b: NDArray) -> float:
+    def _dist(self, a: NDArray, b: NDArray, r_idx: Optional[int] = None) -> float:
         diff = a - b
+        if r_idx is not None and self._robot_scales[r_idx] is not None:
+            diff = diff * self._robot_scales[r_idx]
         if self._is_euclid:
             return float(np.sqrt(np.dot(diff, diff)))
         return float(np.max(np.abs(diff)))
@@ -206,13 +216,44 @@ class GoalSetFocusController:
         home_r = self._home_q[idx]
 
         # Build piecewise knot schedule over `prog`
+        def _detour_wp(q_a: NDArray, q_b: NDArray, mode_kind: Any) -> NDArray:
+            if mode_kind == "mid":
+                mid = 0.5 * (q_a + q_b)
+                wp = mid + 0.35 * (home_r - mid)
+            else:
+                wp = home_r.copy()
+            # Keep any coordinate constant across the segment (e.g. pinned dwell clocks)
+            return np.where(np.abs(q_b - q_a) < 1e-12, q_a, wp)
+
         knots: List[Tuple[float, NDArray]] = [(prog[0], q_p)]
         if via_in and prog[jts[0]] - prog[0] >= 2.0:
-            knots.append((0.5 * (prog[0] + prog[jts[0]]), home_r))
-        for jt_k, g_k in zip(jts, chain_goals):
+            knots.append(
+                (0.5 * (prog[0] + prog[jts[0]]), _detour_wp(q_p, chain_goals[0], via_in))
+            )
+        for m_i, (jt_k, g_k) in enumerate(zip(jts, chain_goals)):
             knots.append((prog[jt_k], g_k))
+            if (
+                via_in == "mid"
+                and via_out == "mid"
+                and m_i + 1 < len(jts)
+                and prog[jts[m_i + 1]] - prog[jt_k] >= 2.0
+            ):
+                g_next = chain_goals[m_i + 1]
+                # Only detour if at least 2 coordinates move (skip 1-D dwell clock advances)
+                if int(np.sum(np.abs(g_next - g_k) > 1e-9)) >= 2:
+                    knots.append(
+                        (
+                            0.5 * (prog[jt_k] + prog[jts[m_i + 1]]),
+                            _detour_wp(g_k, g_next, "mid"),
+                        )
+                    )
         if via_out and prog[-1] - prog[jts[-1]] >= 2.0:
-            knots.append((0.5 * (prog[jts[-1]] + prog[-1]), home_r))
+            knots.append(
+                (
+                    0.5 * (prog[jts[-1]] + prog[-1]),
+                    _detour_wp(chain_goals[-1], q_e, via_out),
+                )
+            )
         knots.append((prog[-1], q_e))
 
         has_coupled = len(hits) > 1
@@ -247,19 +288,20 @@ class GoalSetFocusController:
         return out, jts[0]
 
     def _validate_segment(self, seg: List[State]) -> bool:
-        for st in seg:
-            if not self.planner._check_config_cf(st.q, st.mode):
-                return False
         for l, r in zip(seg, seg[1:]):
             if l.mode != r.mode:
-                if not (
-                    self.planner._collision_free(l.q, r.mode)
-                    and self.env.is_transition(l.q, l.mode)
-                ):
+                if not self.env.is_transition(l.q, l.mode):
                     return False
-            elif not self.planner._check_edge_cf(l.q, r.q, r.mode):
-                return False
-        return True
+        return bool(
+            self.env.is_path_collision_free(
+                seg,
+                resolution=self.env.collision_resolution,
+                tolerance=self.env.collision_tolerance,
+                check_start_and_end=True,
+                check_edges_in_order=True,
+                binary_order=False,
+            )
+        )
 
     def _try_direct_swap(
         self,
@@ -285,8 +327,32 @@ class GoalSetFocusController:
         self._probed_for_path[key] = id(path)
 
         chain_goals = self._chain_goals(tid, j)
+        return self._try_direct_swap_chain(path, p, e, hits, r_idx, chain_goals)
+
+    def _try_direct_swap_chain(
+        self,
+        path: List[State],
+        p: int,
+        e: int,
+        hits: List[Tuple[int, int]],
+        r_idx: int,
+        chain_goals: List[NDArray],
+    ) -> bool:
+        """Collision-checked reroute of ``path[p..e]`` for ``r_idx`` through ``chain_goals``."""
+        if self.planner.has_path_constraints:
+            return False
+
         found_seg = None
-        for via_in, via_out in ((False, False), (True, False), (False, True), (True, True)):
+        detour_schedule = (
+            ((False, False), ("mid", "mid"), (True, True))
+            if (self.bottleneck_dp and not self.coupled_focus)
+            else (
+                ((False, False), ("mid", False), (False, "mid"), ("mid", "mid"), (True, False), (False, True), (True, True))
+                if (self.coupled_focus or self.pair_swap)
+                else ((False, False), (True, False), (False, True), (True, True))
+            )
+        )
+        for via_in, via_out in detour_schedule:
             if self.planner._planning_expired():
                 return False
             res = self._reroute_segment(
@@ -349,15 +415,24 @@ class GoalSetFocusController:
             )
             # Ensure any newly-created ConditionalGoal branch modes exist in planner.trees
             tree_type = type(next(iter(self.planner.trees.values())))
+            newly_added = []
             for st in final:
                 if st.mode not in self.planner.trees:
-                    self.planner.modes.append(st.mode)
                     self.planner._mode_entry_q[st.mode] = st.q
                     self.planner.add_tree(st.mode, tree_type)
                     if hasattr(self.planner.trees[st.mode], "connected"):
                         self.planner.trees[st.mode].connected = True
+                    newly_added.append(st.mode)
             self.planner.update_results_tracking(c_best, final)
             self.planner.tree_extension(final)
+            for nm in newly_added:
+                tr = self.planner.trees.get(nm)
+                if tr is not None and len(tr.subtree) > 0:
+                    if nm not in self.planner.modes:
+                        self.planner.modes.append(nm)
+                else:
+                    self.planner.trees.pop(nm, None)
+                    self.planner._mode_entry_q.pop(nm, None)
             return True
         return False
 
@@ -390,7 +465,68 @@ class GoalSetFocusController:
         c0 = self.gsb.cpb(asg) if use_cpb else 0.0
         opts: List[Tuple[int, int, int, int, int, List[Tuple[int, int]], float]] = []
 
+        # Optional: Bottleneck-focused Viterbi multi-IK DP filter (focuses swaps on bottleneck arms)
+        bn_robots: Optional[set] = None
+        dp_pref: Dict[int, int] = {}
+        if self.bottleneck_dp:
+            n_r = len(self.env.robots)
+            r_lens = [0.0] * n_r
+            for ri in range(n_r):
+                idx_r = self._robot_idx[self.env.robots[ri]]
+                tot = 0.0
+                for m_i in range(len(path) - 1):
+                    if path[m_i].mode == path[m_i + 1].mode:
+                        tot += self._dist(path[m_i].q.state()[idx_r], path[m_i + 1].q.state()[idx_r], ri)
+                r_lens[ri] = tot
+            t_max = max(r_lens) if r_lens else 0.0
+            bn_robots = {ri for ri in range(n_r) if r_lens[ri] >= 0.85 * t_max - 1e-6}
+            # Run exact 1-D Viterbi DP on each bottleneck robot's task sequence
+            for ri in bn_robots:
+                seq_r = [tid for (_, r_x, tid) in cands if r_x == ri]
+                if not seq_r:
+                    continue
+                idx_r = self._robot_idx[self.env.robots[ri]]
+                q0_r = path[0].q.state()[idx_r]
+                qend_r = path[-1].q.state()[idx_r]
+                chains = [[self._chain_goals(tid, j) for j in range(len(self._goalsets[tid]))] for tid in seq_r]
+                # Internal chain cost for each (k, j)
+                intra = [
+                    [
+                        sum(self._dist(a, b, ri) for a, b in zip(cg, cg[1:]))
+                        for cg in ch_k
+                    ]
+                    for ch_k in chains
+                ]
+                dp = [self._dist(q0_r, cg[0], ri) + intra[0][j] for j, cg in enumerate(chains[0])]
+                bptr: List[List[int]] = []
+                for k_s in range(1, len(seq_r)):
+                    new_dp = []
+                    bp_k = []
+                    for j_cur, cg_cur in enumerate(chains[k_s]):
+                        best_v = float("inf")
+                        best_p = 0
+                        for j_prv, cg_prv in enumerate(chains[k_s - 1]):
+                            v = dp[j_prv] + self._dist(cg_prv[-1], cg_cur[0], ri) + intra[k_s][j_cur]
+                            if v < best_v:
+                                best_v = v
+                                best_p = j_prv
+                        new_dp.append(best_v)
+                        bp_k.append(best_p)
+                    dp = new_dp
+                    bptr.append(bp_k)
+                # Include return-to-terminal edge
+                end_dp = [dp[j] + self._dist(chains[-1][j][-1], qend_r, ri) for j in range(len(chains[-1]))]
+                cur_best = int(np.argmin(end_dp))
+                sol_js = [0] * len(seq_r)
+                sol_js[-1] = cur_best
+                for k_s in range(len(seq_r) - 2, -1, -1):
+                    sol_js[k_s] = bptr[k_s][sol_js[k_s + 1]]
+                for tid_k, j_opt in zip(seq_r, sol_js):
+                    dp_pref[tid_k] = int(j_opt)
+
         for _, r_idx, tid in cands:
+            if bn_robots is not None and r_idx not in bn_robots:
+                continue
             cur_j = asg.get(tid, 0)
             goals = self._goalsets[tid]
             span = self._chain_span(path, trans, tid, r_idx)
@@ -402,18 +538,23 @@ class GoalSetFocusController:
             # Actual incumbent robot travel length across [p..e]
             inc_len = 0.0
             for m in range(p, e):
-                inc_len += self._dist(path[m].q.state()[idx], path[m + 1].q.state()[idx])
+                inc_len += self._dist(path[m].q.state()[idx], path[m + 1].q.state()[idx], r_idx)
             q_p = path[p].q.state()[idx]
             q_e = path[e].q.state()[idx]
 
-            for j in range(len(goals)):
+            j_iter = (
+                [dp_pref[tid]]
+                if (self.bottleneck_dp and tid in dp_pref and dp_pref[tid] != cur_j)
+                else range(len(goals))
+            )
+            for j in j_iter:
                 if j == cur_j:
                     continue
                 c_goals = self._chain_goals(tid, j)
-                alt_lb = self._dist(q_p, c_goals[0])
+                alt_lb = self._dist(q_p, c_goals[0], r_idx)
                 for a_g, b_g in zip(c_goals, c_goals[1:]):
-                    alt_lb += self._dist(a_g, b_g)
-                alt_lb += self._dist(c_goals[-1], q_e)
+                    alt_lb += self._dist(a_g, b_g, r_idx)
+                alt_lb += self._dist(c_goals[-1], q_e, r_idx)
                 s_act = max(0.0, inc_len - alt_lb)
 
                 s_cpb = 0.0
@@ -430,6 +571,83 @@ class GoalSetFocusController:
                     w = raw_score / (1.0 + self._tries.get((tid, j), 0))
                     opts.append((tid, j, r_idx, p, e, hits, w))
 
+        # Optional: probe joint 2-consecutive-task IK pair swaps on the same robot
+        if self.pair_swap and not self.planner.has_path_constraints:
+            by_robot: Dict[int, List[Tuple[int, int]]] = {}
+            for i_t, ri, tid in trans:
+                if tid in self._single_robot_tasks:
+                    by_robot.setdefault(ri, []).append((i_t, tid))
+            pair_cands = []
+            for ri, seq_r in by_robot.items():
+                idx = self._robot_idx[self.env.robots[ri]]
+                for a_k in range(len(seq_r) - 1):
+                    _, t1 = seq_r[a_k]
+                    _, t2 = seq_r[a_k + 1]
+                    sp1 = self._chain_span(path, trans, t1, ri)
+                    sp2 = self._chain_span(path, trans, t2, ri)
+                    if sp1 is None or sp2 is None:
+                        continue
+                    p1, _, hits1 = sp1
+                    _, e2, hits2 = sp2
+                    if hits1[-1][0] >= hits2[0][0]:
+                        continue
+                    # Ensure no intermediate task of robot ri lies strictly between hits1 and hits2
+                    mid_other = [i for (i, r_x, _) in trans if r_x == ri and hits1[-1][0] < i < hits2[0][0]]
+                    if mid_other:
+                        continue
+                    c_j1 = asg.get(t1, 0)
+                    c_j2 = asg.get(t2, 0)
+                    inc_pair = sum(
+                        self._dist(path[m].q.state()[idx], path[m + 1].q.state()[idx], ri)
+                        for m in range(p1, e2)
+                    )
+                    q_p1 = path[p1].q.state()[idx]
+                    q_e2 = path[e2].q.state()[idx]
+                    best_p_score = 0.0
+                    best_p_choice = None
+                    for j1 in range(len(self._goalsets[t1])):
+                        if j1 == c_j1:
+                            continue
+                        cg1 = self._chain_goals(t1, j1)
+                        d_in = self._dist(q_p1, cg1[0], ri) + sum(
+                            self._dist(a_g, b_g, ri) for a_g, b_g in zip(cg1, cg1[1:])
+                        )
+                        for j2 in range(len(self._goalsets[t2])):
+                            if j2 == c_j2:
+                                continue
+                            cg2 = self._chain_goals(t2, j2)
+                            d_all = (
+                                d_in
+                                + self._dist(cg1[-1], cg2[0], ri)
+                                + sum(self._dist(a_g, b_g, ri) for a_g, b_g in zip(cg2, cg2[1:]))
+                                + self._dist(cg2[-1], q_e2, ri)
+                            )
+                            s_a = max(0.0, inc_pair - d_all)
+                            s_c = 0.0
+                            if use_cpb:
+                                alt_a = dict(asg)
+                                alt_a[t1] = j1
+                                for kf, cmap in self._coupled_followers.get(t1, ()):
+                                    alt_a[kf] = cmap[j1]
+                                alt_a[t2] = j2
+                                for kf, cmap in self._coupled_followers.get(t2, ()):
+                                    alt_a[kf] = cmap[j2]
+                                s_c = max(0.0, c0 - self.gsb.cpb(alt_a))
+                            sc = s_c + 0.35 * s_a
+                            if sc > best_p_score:
+                                best_p_score = sc
+                                best_p_choice = (t1, j1, t2, j2, ri, p1, e2, hits1 + hits2, cg1 + cg2)
+                    if best_p_choice is not None and best_p_score > 0.05:
+                        pkey = (best_p_choice[0], best_p_choice[1], best_p_choice[2], best_p_choice[3])
+                        if self._probed_for_path.get(pkey) != id(path):
+                            pair_cands.append((best_p_score, pkey, best_p_choice))
+            if pair_cands and np.random.random() < 0.25:
+                pair_cands.sort(key=lambda x: -x[0])
+                _, pkey, (t1, j1, t2, j2, ri, p1, e2, comb_hits, comb_goals) = pair_cands[0]
+                self._probed_for_path[pkey] = id(path)
+                if self._try_direct_swap_chain(path, p1, e2, comb_hits, ri, comb_goals):
+                    return False
+
         if not opts:
             return False
         weights = np.asarray([o[6] for o in opts], dtype=np.float64)
@@ -442,7 +660,7 @@ class GoalSetFocusController:
             return False
 
         # Fall back to prefix-biased focus corridor sampling if direct+via-home collided
-        if len(hits) > 1:
+        if len(hits) > 1 and not self.coupled_focus:
             return False
         guide = self._build_guide(path, tid, j)
         if guide is None:
@@ -453,6 +671,7 @@ class GoalSetFocusController:
             left=self.focus_len,
             path_id=id(path),
             guide=guide,
+            coupled=(len(hits) > 1),
         )
         return True
 
@@ -491,14 +710,20 @@ class GoalSetFocusController:
         jt = G["jt"]
         if np.random.random() < self.focus_trans_prob:
             st = G["states"][jt]
-            return State(st.q, st.mode)
-        # Bias 70% of corridor samples onto the incoming prefix [0..jt] so the tree reaches
-        # g_new fast, letting maybe_bridge_orphan_root complete the suffix in one shot.
-        if jt > 0 and np.random.random() < 0.7:
+            if st.mode in self.planner.trees:
+                return State(st.q, st.mode)
+        # For coupled chains (dwell / approach-lift), restrict samples to the incoming prefix
+        # [0..jt] where modes already exist in planner.trees, letting maybe_bridge_orphan_root
+        # walk the coupled followers and bridge the suffix once g_new is reached.
+        if f.get("coupled", False):
+            k_pick = int(np.random.randint(0, jt + 1)) if jt > 0 else 0
+        elif jt > 0 and np.random.random() < 0.7:
             k_pick = int(np.random.randint(0, jt + 1))
         else:
             k_pick = int(np.random.randint(len(G["states"])))
         st = G["states"][k_pick]
+        if st.mode not in self.planner.trees:
+            return None
         q = st.q.state().copy()
         idx = G["idx"]
         q[idx] = np.clip(
@@ -532,7 +757,8 @@ class GoalSetFocusController:
         if len(done) != 1 or done[0] not in self._single_robot_tasks:
             return
         tid = done[0]
-        if tid in self._coupled_followers:
+        is_coupled = tid in self._coupled_followers
+        if is_coupled and not self.coupled_focus:
             return
         r_idx = self._single_robot_tasks[tid]
         idx = self._robot_idx[self.env.robots[r_idx]]
@@ -557,30 +783,68 @@ class GoalSetFocusController:
             return
         self._bridged_for_path[key] = id(path)
 
-        hit = [i for (i, ri, tt) in trans if tt == tid and ri == r_idx]
-        if not hit:
-            return
-        i_t = hit[0]
-        nxt = [i for (i, ri, _) in trans if ri == r_idx and i > i_t]
-        e = nxt[0] if nxt else len(path) - 1
-        if i_t + 1 >= len(path):
-            return
+        if is_coupled:
+            span = self._chain_span(path, trans, tid, r_idx)
+            if span is None:
+                return
+            p, e, hits = span
+            c_goals = self._chain_goals(tid, g_idx)
+            # Build suffix starting right after hits[0] (at n_trans in next_mode) through
+            # coupled followers c_goals[1:] and trailing suffix to path[e]
+            i_start = hits[0][0] + 1
+            if i_start >= e:
+                return
+            sub_hits = [(i_h - i_start, tk) for (i_h, tk) in hits[1:]]
+            # Use _reroute_segment on path[i_start..e] with start pinned to n_trans.state.q
+            sub_path = list(path[i_start : e + 1])
+            q0_mod = sub_path[0].q.state().copy()
+            q0_mod[idx] = n_trans.state.q.state()[idx]
+            sub_path[0] = State(sub_path[0].q.from_flat(q0_mod), next_mode)
+            if sub_hits:
+                res_s = self._reroute_segment(
+                    sub_path, 0, len(sub_path) - 1, sub_hits, r_idx, c_goals[1:]
+                )
+                if res_s is None:
+                    return
+                suf, _ = res_s
+            else:
+                return
+            # Register any newly-created coupled ConditionalGoal branch modes in planner.trees
+            tree_type = type(next(iter(self.planner.trees.values())))
+            newly_added_modes = []
+            for st in suf:
+                if st.mode not in self.planner.trees:
+                    self.planner._mode_entry_q[st.mode] = st.q
+                    self.planner.add_tree(st.mode, tree_type)
+                    if hasattr(self.planner.trees[st.mode], "connected"):
+                        self.planner.trees[st.mode].connected = True
+                    newly_added_modes.append(st.mode)
+        else:
+            newly_added_modes = []
+            hit = [i for (i, ri, tt) in trans if tt == tid and ri == r_idx]
+            if not hit:
+                return
+            i_t = hit[0]
+            nxt = [i for (i, ri, _) in trans if ri == r_idx and i > i_t]
+            e = nxt[0] if nxt else len(path) - 1
+            if i_t + 1 >= len(path):
+                return
 
-        stretch = interpolate_path(path[i_t + 1 : e + 1], 0.4)
-        if len(stretch) < 2:
-            return
-        g_new = n_trans.state.q.state()[idx]
-        q_e = stretch[-1].q.state()[idx]
-        progress = [0]
-        for k in range(1, len(stretch)):
-            step = 0 if stretch[k].mode != stretch[k - 1].mode else 1
-            progress.append(progress[-1] + step)
-        total_steps = max(1, progress[-1])
-        suf: List[State] = [State(n_trans.state.q, next_mode)]
-        for k in range(1, len(stretch)):
-            q = stretch[k].q.state().copy()
-            q[idx] = g_new + (progress[k] / total_steps) * (q_e - g_new)
-            suf.append(State(stretch[k].q.from_flat(q), stretch[k].mode))
+            stretch = interpolate_path(path[i_t + 1 : e + 1], 0.4)
+            if len(stretch) < 2:
+                return
+            g_new = n_trans.state.q.state()[idx]
+            q_e = stretch[-1].q.state()[idx]
+            progress = [0]
+            for k in range(1, len(stretch)):
+                step = 0 if stretch[k].mode != stretch[k - 1].mode else 1
+                progress.append(progress[-1] + step)
+            total_steps = max(1, progress[-1])
+            suf: List[State] = [State(n_trans.state.q, next_mode)]
+            for k in range(1, len(stretch)):
+                q = stretch[k].q.state().copy()
+                q[idx] = g_new + (progress[k] / total_steps) * (q_e - g_new)
+                suf.append(State(stretch[k].q.from_flat(q), stretch[k].mode))
 
         from multi_robot_multi_goal_planning.planners.rrtstar_base import Node
 
@@ -628,7 +892,23 @@ class GoalSetFocusController:
             cur_node = n_new
 
         if not all_valid:
+            for nm in newly_added_modes:
+                tr = self.planner.trees.get(nm)
+                if tr is None or len(tr.subtree) == 0:
+                    self.planner.trees.pop(nm, None)
+                    self.planner._mode_entry_q.pop(nm, None)
+                elif nm not in self.planner.modes:
+                    self.planner.modes.append(nm)
             return
+
+        for nm in newly_added_modes:
+            tr = self.planner.trees.get(nm)
+            if tr is not None and len(tr.subtree) > 0:
+                if nm not in self.planner.modes:
+                    self.planner.modes.append(nm)
+            else:
+                self.planner.trees.pop(nm, None)
+                self.planner._mode_entry_q.pop(nm, None)
 
         if self.env.is_transition(cur_node.state.q, cur_mode) or self.env.done(
             cur_node.state.q, cur_mode

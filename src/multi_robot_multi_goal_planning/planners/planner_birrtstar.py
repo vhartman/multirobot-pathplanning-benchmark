@@ -10,6 +10,7 @@ from multi_robot_multi_goal_planning.problems.planning_env import (
     Mode,
 )
 from multi_robot_multi_goal_planning.problems.core.configuration import Configuration, batch_config_dist
+from multi_robot_multi_goal_planning.problems.core.goals import GoalSet
 
 from .rrtstar_base import (
     BaseRRTConfig,
@@ -121,7 +122,24 @@ class BidirectionalRRTstar(BaseRRTstar):
                 self.has_path_constraints
                 and self.constraint_provider.for_mode(new_mode).has_nonlinear
             )
-            if is_nl:
+            has_gsb_multi = False
+            if (
+                self.goal_set_bounds is not None
+                and self.config.goal_set_prior != "none"
+                and not self.operation.init_sol
+            ):
+                next_combos = self.env.get_valid_next_task_combinations(new_mode)
+                if len(next_combos) == 1:
+                    t_act = self.env.get_active_task(new_mode, next_combos[0])
+                    if isinstance(t_act.goal, GoalSet) and len(t_act.goal.goals) > 1:
+                        has_gsb_multi = True
+            if has_gsb_multi:
+                # Seed only the #1 GoalSetBounds-ranked branch first so greedy nearest-
+                # neighbor connect() follows the globally optimal chain instead of hijacking
+                # onto a myopically closer branch. If the mode doesn't connect within 20
+                # forward nodes, lazy top-up seeds untried branches in GSB rank order.
+                init_seeds = 1
+            elif is_nl:
                 init_seeds = min(self.config.transition_nodes, 5)
             elif self.config.lazy_init_transition_seeds and not self.operation.init_sol:
                 n_next = len(self.env.get_valid_next_task_combinations(new_mode))
@@ -130,23 +148,34 @@ class BidirectionalRRTstar(BaseRRTstar):
                 init_seeds = self.config.transition_nodes
             if init_seeds < self.config.transition_nodes:
                 self._nl_next_seed_size[new_mode] = 20
-            for _ in range(init_seeds):
-                node = self._add_transition_seed(new_mode)
-                if node is None:
+            added_seeds = 0
+            seed_attempts = 0
+            max_seed_attempts = max(init_seeds * 2, init_seeds + 4)
+            while added_seeds < init_seeds and seed_attempts < max_seed_attempts:
+                seed_attempts += 1
+                node, was_dup = self._add_transition_seed_with_status(new_mode)
+                if node is not None:
+                    added_seeds += 1
+                elif not was_dup:
                     if new_mode in self.modes and not self.transition_node_ids.get(new_mode):
                         self.modes.remove(new_mode)
                     break
 
     def _add_transition_seed(self, mode: Mode) -> Optional[Node]:
         """Sample one transition config and add it as a new seed to the goal-side subtree. Returns the node, or None on failure or duplicate."""
+        node, _ = self._add_transition_seed_with_status(mode)
+        return node
+
+    def _add_transition_seed_with_status(self, mode: Mode) -> Tuple[Optional[Node], bool]:
+        """Like ``_add_transition_seed``, also indicating whether rejection was due to a duplicate."""
         q = self._sample_transition_config_fn(mode)
         if q is None:
-            return None
+            return None, False
         # Reject if this config already exists among transition nodes
         for nid in self.transition_node_ids.get(mode, []):
             existing = self.trees[mode].subtree.get(nid) or self.trees[mode].subtree_b.get(nid)
             if existing is not None and np.equal(q.state(), existing.state.q.state()).all():
-                return None
+                return None, True
         node = Node(State(q, mode), self.operation)
         node.cost_to_parent = 0.0
         node.cost = np.inf
@@ -156,7 +185,7 @@ class BidirectionalRRTstar(BaseRRTstar):
         self.operation.costs = self.trees[mode].ensure_capacity(
             self.operation.costs, node.id
         )
-        return node
+        return node, False
 
     def manage_transition(self, mode: Mode, n_new: Node) -> None:
         if mode not in self.modes:
@@ -285,6 +314,8 @@ class BidirectionalRRTstar(BaseRRTstar):
         transition_node = self.get_transition_node(
             mode, self.transition_node_ids[mode][-1]
         )
+        if transition_node is None:
+            return
         # initial solution has been found for the frist time in this mode
         if not self.trees[mode].connected:
             self.trees[mode].connected = True
@@ -574,7 +605,7 @@ class BidirectionalRRTstar(BaseRRTstar):
             #     if active_mode.task_ids == [32, 28, 32, 28]:
             #         self.env.C.view(True)
             
-            if self.swap:
+            if self.swap and self.trees[active_mode].subtree_b:
                 self.trees[active_mode].swap(self.config.balanced_trees)
 
             if not optimize and self.operation.init_sol:
