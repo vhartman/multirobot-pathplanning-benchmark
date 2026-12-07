@@ -10,6 +10,7 @@ from .rai import rai_unordered_envs
 from .rai import rai_free_envs
 from .rai import rai_envs_constrained
 from .rai import rai_skill_envs
+from .rai import rai_stress_skill_envs
 
 import sys
 # find_spec is NOT a reliable "importable" test: the mr_planner_core .so on disk is built for

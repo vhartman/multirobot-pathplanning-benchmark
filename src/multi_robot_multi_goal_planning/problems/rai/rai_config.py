@@ -9657,6 +9657,8 @@ def make_bimanual_sorting(view: bool = False):
         )
 
         keyframes = solve_komo_problem(komo, 10, c_tmp, False, 3, 1.5)
+        if keyframes is None:
+            keyframes = solve_komo_problem(komo, 60, c_tmp, False, 3, 1.5)
         return keyframes
     
     pre_pick_pose_a1, pre_place_pose_a1 = compute_poses(C, "a1_ur_", "obj1", "goal1")
@@ -9851,6 +9853,8 @@ def make_single_agent_bin_picking_env(view: bool = False):
         )
 
         keyframes = solve_komo_problem(komo, 10, c_tmp, False, 3, 1.5)
+        if keyframes is None:
+            keyframes = solve_komo_problem(komo, 60, c_tmp, False, 3, 1.5)
         return keyframes
     
     pre_pick, pre_place_pose_obj1 = compute_poses(C, "a1_ur_", "obj1", "goal1")
@@ -10057,6 +10061,8 @@ def make_multi_agent_bin_picking(num_objs=4):
         )
 
         keyframes = solve_komo_problem(komo, 10, c_tmp, False, 3, 1.5)
+        if keyframes is None:
+            keyframes = solve_komo_problem(komo, 60, c_tmp, False, 3, 1.5)
         return keyframes
     
     a1_pre_pick, a1_pre_place_pose_left = compute_poses(C, "a1_ur_", "obj1", "goal1")
@@ -10283,6 +10289,8 @@ def make_single_agent_bin_packing_env(compute_multiple_pre_place: bool = False, 
         )
 
         keyframes = solve_komo_problem(komo, 10, c_tmp, False, 3, 1.5)
+        if keyframes is None:
+            keyframes = solve_komo_problem(komo, 60, c_tmp, False, 3, 1.5)
         return keyframes
     
     pre_pick_type_1, pre_place = compute_poses(C, "a1_ur_", "obj1", "goal1")
@@ -10519,6 +10527,8 @@ def make_multi_agent_bin_packing_env(num_objs=3, view: bool = False):
         )
 
         keyframes = solve_komo_problem(komo, 10, c_tmp, False, 3, 1.5)
+        if keyframes is None:
+            keyframes = solve_komo_problem(komo, 60, c_tmp, False, 3, 1.5)
         return keyframes
     
     a1_pre_pick_type_1, a1_pre_place = compute_poses(C, "a1_ur_", "obj1", "goal1")
@@ -10761,6 +10771,8 @@ def make_single_robot_insert(view: bool = False):
         )
 
         keyframes = solve_komo_problem(komo, 10, c_tmp, False, 3, 1.5)
+        if keyframes is None:
+            keyframes = solve_komo_problem(komo, 60, c_tmp, False, 3, 1.5)
         return keyframes
     
     pre_pick_obj_1, pre_place_obj_1 = compute_poses(C, "a1_ur_", "obj1", "goal1")
@@ -11002,6 +11014,8 @@ def make_multi_robot_insert(view: bool = False):
         )
 
         keyframes = solve_komo_problem(komo, 10, c_tmp, False, 3, 1.5)
+        if keyframes is None:
+            keyframes = solve_komo_problem(komo, 60, c_tmp, False, 3, 1.5)
         return keyframes
     
     pre_pick_obj_1, pre_place_obj_1 = compute_poses(C, "a1_ur_", "obj1", "goal1")
