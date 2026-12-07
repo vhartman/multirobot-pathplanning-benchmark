@@ -440,9 +440,32 @@ class InformedSampling:
             random.seed(seed)
             np.random.seed(seed)
         new_samples = []
-        path_segment_costs = self.env.batch_config_cost(path[:-1], path[1:])
+        path_key = (id(path), len(path))
+        if getattr(self, "_cached_path_key", None) != path_key:
+            self._cached_path_key = path_key
+            self._cached_seg_costs = self.env.batch_config_cost(path[:-1], path[1:])
+            self._cached_seg_cumsum = np.cumsum(self._cached_seg_costs)
+            self._cached_mode_idx_bounds = {}
+        path_segment_costs = self._cached_seg_costs
+        path_segment_costs_cumsum = self._cached_seg_cumsum
 
         in_between_mode_cache = {}
+        # Pre-filter indices bracketing active_mode in sampling_based mode so we
+        # don't discard ~94% of outer iterations on long-horizon paths.
+        mode_start_pool = None
+        mode_end_pool = None
+        if self.planning_approach == "sampling_based" and active_mode is not None:
+            if active_mode not in self._cached_mode_idx_bounds:
+                idxs = [i for i, s in enumerate(path) if s.mode == active_mode]
+                if idxs:
+                    first_i, last_i = idxs[0], idxs[-1]
+                    self._cached_mode_idx_bounds[active_mode] = (
+                        list(range(0, last_i + 1)),
+                        list(range(first_i, len(path))),
+                    )
+                else:
+                    self._cached_mode_idx_bounds[active_mode] = (None, None)
+            mode_start_pool, mode_end_pool = self._cached_mode_idx_bounds[active_mode]
 
         num_attempts = 0
         while len(new_samples) < batch_size:
@@ -450,23 +473,18 @@ class InformedSampling:
                 break
 
             num_attempts += 1
-            # print(len(new_samples))
             # sample mode
             if self.locally_informed_sampling:
-                path_segment_costs_cumsum = np.cumsum(path_segment_costs)
-
                 for _ in range(500):
-                    # 1. Picks two random points on the path
-                    start_ind = random.randint(0, len(path) - 1)
-                    end_ind = random.randint(0, len(path) - 1)
-
-                    # if path[start_ind].mode == path[end_ind].mode:
-                    #     continue
+                    if mode_start_pool is not None and mode_end_pool is not None:
+                        start_ind = random.choice(mode_start_pool)
+                        end_ind = random.choice(mode_end_pool)
+                    else:
+                        start_ind = random.randint(0, len(path) - 1)
+                        end_ind = random.randint(0, len(path) - 1)
 
                     if end_ind - start_ind > 2:
-                        # if end_ind - start_ind > 2 and end_ind - start_ind < 50:
                         current_cost = path_segment_costs_cumsum[end_ind - 1] - (path_segment_costs_cumsum[start_ind - 1] if start_ind > 0 else 0)
-                        # current_cost = sum(path_segment_costs[start_ind:end_ind])
                         lb_cost = self.env.config_cost(
                             path[start_ind].q, path[end_ind].q
                         )
@@ -474,36 +492,20 @@ class InformedSampling:
                         if lb_cost < current_cost:
                             break
 
-                # we need to sample from the set of all reachable modes here
-                # not only from the modes on the path
-                if (
-                    path[start_ind].mode,
-                    path[end_ind].mode,
-                ) not in in_between_mode_cache:
-                    # 2. Generates a list of all modes that exist between the two randomly picked points 
-                    in_between_modes = self.get_inbetween_modes(
-                        path[start_ind].mode, path[end_ind].mode
-                    )
-                    in_between_mode_cache[
-                        (path[start_ind].mode, path[end_ind].mode)
-                    ] = in_between_modes
-
-                # print(in_between_mode_cache[(path[start_ind].mode, path[end_ind].mode)])
-
-                if False: #g is not None:
-                    samples_per_mode = {}
-                    p = []
-                    for mode in in_between_mode_cache[(path[start_ind].mode, path[end_ind].mode)]:
-                        samples_per_mode[mode] = len(g.nodes[mode])
-                        p.append(1/len(g.nodes[mode]))
-
-                    m = random.choices(
-                        in_between_mode_cache[(path[start_ind].mode, path[end_ind].mode)], weights=p
-                    )[0]
-
+                if self.planning_approach == "sampling_based" and active_mode is not None and mode_start_pool is not None:
+                    m = active_mode
                 else:
-                    # 3. Randomly picks a mode from newly generated list of modes (in_between_mode_cache) 
-                    # Completely IGNORES the reached_modes!!! Therefore, filter before sampling
+                    if (
+                        path[start_ind].mode,
+                        path[end_ind].mode,
+                    ) not in in_between_mode_cache:
+                        in_between_modes = self.get_inbetween_modes(
+                            path[start_ind].mode, path[end_ind].mode
+                        )
+                        in_between_mode_cache[
+                            (path[start_ind].mode, path[end_ind].mode)
+                        ] = in_between_modes
+
                     in_between_modes = in_between_mode_cache[
                         (path[start_ind].mode, path[end_ind].mode)
                     ]
@@ -513,23 +515,19 @@ class InformedSampling:
                     if not candidate_modes:
                         continue
 
-                    m = random.choice(candidate_modes) 
-
-                # k = random.randint(start_ind, end_ind)
-                # m = path[k].mode
+                    m = random.choice(candidate_modes)
             else:
-                # 4. ONLY HERE the filtered non_skill_modes list is used (if locally_informed_sampling is False)
                 start_ind = 0
                 end_ind = len(path) - 1
-                m = self.sample_mode(reached_modes=reached_modes)
+                m = active_mode if (self.planning_approach == "sampling_based" and active_mode is not None) else self.sample_mode(reached_modes=reached_modes)
 
             if self.planning_approach == "sampling_based" and active_mode != m:
                 continue
 
-
-            # print(m)
-
-            current_cost = sum(path_segment_costs[start_ind:end_ind])
+            current_cost = float(
+                path_segment_costs_cumsum[end_ind - 1]
+                - (path_segment_costs_cumsum[start_ind - 1] if start_ind > 0 else 0.0)
+            )
 
             # tmp = 0
             # for i in range(start_ind, end_ind):
@@ -770,58 +768,32 @@ class InformedSampling:
 
         new_transitions = []
         num_attempts = 0
-        path_segment_costs = self.env.batch_config_cost(path[:-1], path[1:])
+        path_key = (id(path), len(path))
+        if getattr(self, "_cached_path_key", None) != path_key:
+            self._cached_path_key = path_key
+            self._cached_seg_costs = self.env.batch_config_cost(path[:-1], path[1:])
+            self._cached_seg_cumsum = np.cumsum(self._cached_seg_costs)
+            self._cached_mode_idx_bounds = {}
+        path_segment_costs = self._cached_seg_costs
+        path_segment_costs_cumsum = self._cached_seg_cumsum
 
         in_between_mode_cache = {}
-
-        # Precompute valid start/end index pools so we never sample a
-        # (start, end, mode) combo that can't contain active_mode.
-        # Uses mode-graph reachability to handle branches correctly.
-        # if False: #self.planning_approach == "sampling_based" and active_mode is not None:
-        #     # Descendants: modes reachable from active_mode (fixed graph → cache forever).
-        #     if active_mode not in self._mode_descendants_cache:
-        #         descendants: set = {active_mode}
-        #         queue = [active_mode]
-        #         while queue:
-        #             m = queue.pop()
-        #             for child in (m.next_modes or []):
-        #                 if child not in descendants:
-        #                     descendants.add(child)
-        #                     queue.append(child)
-        #         self._mode_descendants_cache[active_mode] = descendants
-        #     descendants = self._mode_descendants_cache[active_mode]
-
-        #     # Ancestors: modes from which active_mode is reachable.
-        #     # Keyed by (mode, len(reached_modes)) so it refreshes when new modes arrive.
-        #     ancestors_key = (active_mode, len(reached_modes))
-        #     if ancestors_key not in self._mode_ancestors_cache:
-        #         reverse_edges: dict = {}
-        #         for m in reached_modes:
-        #             for child in (m.next_modes or []):
-        #                 reverse_edges.setdefault(child, []).append(m)
-        #         ancestors: set = {active_mode}
-        #         queue = [active_mode]
-        #         while queue:
-        #             m = queue.pop()
-        #             for parent in reverse_edges.get(m, []):
-        #                 if parent not in ancestors:
-        #                     ancestors.add(parent)
-        #                     queue.append(parent)
-        #         self._mode_ancestors_cache[ancestors_key] = ancestors
-        #     ancestors = self._mode_ancestors_cache[ancestors_key]
-
-        #     valid_start_indices = [i for i, s in enumerate(path) if s.mode in ancestors]
-        #     valid_end_indices = [i for i, s in enumerate(path) if s.mode in descendants]
-
-        #     if not valid_start_indices or not valid_end_indices:
-        #         return new_transitions
-        # else:
-        #     valid_start_indices = list(range(len(path)))
-        #     valid_end_indices = list(range(len(path)))
-
-        # TODO: figure out whats going on and why this is better
         valid_start_indices = list(range(len(path)))
         valid_end_indices = list(range(len(path)))
+        if self.planning_approach == "sampling_based" and active_mode is not None:
+            if active_mode not in self._cached_mode_idx_bounds:
+                idxs = [i for i, s in enumerate(path) if s.mode == active_mode]
+                if idxs:
+                    self._cached_mode_idx_bounds[active_mode] = (
+                        list(range(0, idxs[-1] + 1)),
+                        list(range(idxs[0], len(path))),
+                    )
+                else:
+                    self._cached_mode_idx_bounds[active_mode] = (None, None)
+            sp, ep = self._cached_mode_idx_bounds[active_mode]
+            if sp is not None and ep is not None:
+                valid_start_indices = sp
+                valid_end_indices = ep
 
         while len(new_transitions) < batch_size:
             num_attempts += 1
@@ -831,8 +803,6 @@ class InformedSampling:
 
             # sample mode
             if self.locally_informed_sampling:
-                path_segment_costs_cumsum = np.cumsum(path_segment_costs)
-
                 num_idx_attempts = 0
                 found_potential_indices = True
                 while True:
@@ -842,7 +812,7 @@ class InformedSampling:
                     start_ind = random.choice(valid_start_indices)
                     end_ind = random.choice(valid_end_indices)
 
-                    if num_idx_attempts > 1000:
+                    if num_idx_attempts > 200:
                         found_potential_indices = False
                         break
 
@@ -945,13 +915,13 @@ class InformedSampling:
                 if to_q_cost[0] + to_q_cost[1] > current_cost:
                     continue
 
+                if not self.env.is_collision_free(q, mode):
+                    continue
+
                 if self.env.is_terminal_mode(mode):
                     assert False
                 else:
                     next_modes = self.env.get_next_modes(q, mode)
-
-                if not self.env.is_collision_free(q, mode):
-                    continue
                     
                 improving_modes = []
                 for next_mode in next_modes:

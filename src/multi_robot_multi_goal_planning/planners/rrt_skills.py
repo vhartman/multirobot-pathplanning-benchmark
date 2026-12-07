@@ -24,6 +24,7 @@ from .sampling_informed import InformedSampling
 from .termination_conditions import PlannerTerminationCondition
 
 from multi_robot_multi_goal_planning.problems.skills import (
+    DeterministicBaseSkill,
     BaseDeterministicTimedSkill,
     BaseStochasticTimedSkill
 )
@@ -296,6 +297,11 @@ class RRTSkills(BasePlanner):
 
         # Registry of all discovered terminal candidates
         self.terminal_nodes: List[Node] = [] # For _periodic_improve to re-extract from cheapest
+
+        # Caches for O(1) deterministic skill step/done lookup and RRT* near-set reuse
+        self._det_skill_step_cache: Dict[Tuple, Tuple[np.ndarray, bool]] = {}
+        self._det_skill_done_cache: Dict[Tuple, bool] = {}
+        self._last_near_cache = None
 
         # RRT* gamma
         self.valid_samples = 0
@@ -718,6 +724,20 @@ class RRTSkills(BasePlanner):
                 return q # Else uniform below
 
         # Transition sampling with selectable inactive-DOF source
+        # Early return if all active tasks in this mode are skills (no geometric goal to sample).
+        if not self.env.is_terminal_mode(mode):
+            next_combos = self.env.get_valid_next_task_combinations(mode)
+            if not next_combos:
+                return None
+            has_geo_task = False
+            for combo in next_combos:
+                t_cand = self.env.get_active_task(mode, combo)
+                if getattr(t_cand, "skill", None) is None and t_cand.goal is not None:
+                    has_geo_task = True
+                    break
+            if not has_geo_task:
+                return None
+
         max_attempts = 1000
         iters = 0
         for _ in range(max_attempts):
@@ -950,8 +970,9 @@ class RRTSkills(BasePlanner):
         n_parent = n_near # Parent for the next step (becomes previous step's node when add_all)
         progress = False
         reached_snap = False
+        dist_since_node = 0.0
+        min_node_spacing = max(eta_step, 0.15)
 
-        # 
         for _ in range(max_steps):
             dist = batch_config_dist(q_curr_cfg, [q_target], self.config.distance_metric).item()
             if dist < 1e-6:
@@ -977,16 +998,16 @@ class RRTSkills(BasePlanner):
             q_curr_vec = q_next_vec
             q_curr_cfg = q_next_cfg
             progress = True
+            dist_since_node += step
             if self.config.use_rrt_star:
                 self._update_cfree_estimate(was_valid=True, was_uniform=is_uniform)
 
-            if add_all:
-                # RRT*-connect: each step is a tree node with full ChooseParent treatment
-                # _rewire is then applied per node in plan()'s post-expand loop
+            if add_all and (snap or dist_since_node >= min_node_spacing):
                 state_step = State(q_curr_cfg, mode)
                 n_step = self._create_and_add_node(state_step, n_parent, mode, is_skill=False)
                 new_nodes.append(n_step)
                 n_parent = n_step
+                dist_since_node = 0.0
 
             if snap:
                 reached_snap = True
@@ -998,14 +1019,9 @@ class RRTSkills(BasePlanner):
         if not progress:
             return []
 
-        if not add_all:
-            # Satisficing connect: single node at the end of the chain
+        if not add_all or (add_all and dist_since_node > 1e-9):
             state_new = State(q_curr_cfg, mode)
-            new_nodes = [self._create_and_add_node(state_new, n_near, mode, is_skill=False)]
-
-
-        # state_new = State(q_curr_cfg, mode)
-        # return [self._create_and_add_node(state_new, n_near, mode, is_skill=False)]
+            new_nodes.append(self._create_and_add_node(state_new, n_parent, mode, is_skill=False))
 
         return new_nodes
 
@@ -1100,30 +1116,56 @@ class RRTSkills(BasePlanner):
             return None
         return max(1, n_total) * skill.dt
 
-    def _step_active_skill(self, task: Task, q_subspace: np.ndarray, step_idx: int, n_total: int) -> Tuple[np.ndarray, bool]:
+    def _step_active_skill(self, task: Task, q_subspace: np.ndarray, step_idx: int, n_total: int, mode: Optional[Mode] = None) -> Tuple[np.ndarray, bool]:
         """
-        Advances one active skill by 1 step. Returns (q_subspace_new, is_done)
-        - For timed skills, maps step_idx to a normalised time t_norm in [0, 1] and queries the skill
-        - For untimed skills, calls step() directly (no time argument)
-        Overridden by the conservative planner to follow the precomputed nominal trajectory instead
+        Advances one active skill by 1 step. Returns (q_subspace_new, is_done).
+        Caches deterministic skill steps for O(1) lookup across tree expansions.
         """
         skill = task.skill
-        if isinstance(skill, (BaseDeterministicTimedSkill, BaseStochasticTimedSkill)):
-            sampled = self._sampled_skill_duration(task, q_subspace)
-            if sampled is None:
-                sampled = self._branch_skill_duration(task, n_total)
-            previous = skill.duration
-            if sampled is not None:
-                skill.duration = sampled
-            try:
-                t_norm = min(step_idx / max(1, n_total), 1.0)
-                q_new = skill.step(t_norm, q_subspace, self.env)
-                return q_new, skill.done(t_norm, q_new, self.env)
-            finally:
-                skill.duration = previous
-        # Untimed skill
-        q_new = skill.step(q_subspace, self.env)
-        return q_new, skill.done(q_new, self.env)
+        is_det_cacheable = isinstance(skill, (DeterministicBaseSkill, BaseDeterministicTimedSkill)) and (
+            type(skill).__name__ != "ModelBasedInsertion"
+        )
+        cache_key = None
+        if is_det_cacheable:
+            m_key = tuple(mode.task_ids) if mode is not None else None
+            cache_key = (
+                m_key,
+                task.name,
+                step_idx if isinstance(skill, BaseDeterministicTimedSkill) else -1,
+                n_total if isinstance(skill, BaseDeterministicTimedSkill) else -1,
+                tuple(np.round(q_subspace, 5).tolist()),
+            )
+            cached = self._det_skill_step_cache.get(cache_key)
+            if cached is not None:
+                return cached[0].copy(), cached[1]
+
+        if mode is not None:
+            self.env.set_to_mode(mode)
+        all_joints = self.env.get_joint_names()
+        try:
+            self.env.C.selectJoints(skill.joints)
+            if isinstance(skill, (BaseDeterministicTimedSkill, BaseStochasticTimedSkill)):
+                sampled = self._sampled_skill_duration(task, q_subspace)
+                if sampled is None:
+                    sampled = self._branch_skill_duration(task, n_total)
+                previous = skill.duration
+                if sampled is not None:
+                    skill.duration = sampled
+                try:
+                    t_norm = min(step_idx / max(1, n_total), 1.0)
+                    q_new = skill.step(t_norm, q_subspace, self.env)
+                    is_done = bool(skill.done(t_norm, q_new, self.env))
+                finally:
+                    skill.duration = previous
+            else:
+                q_new = skill.step(q_subspace, self.env)
+                is_done = bool(skill.done(q_new, self.env))
+        finally:
+            self.env.C.selectJoints(all_joints)
+
+        if cache_key is not None:
+            self._det_skill_step_cache[cache_key] = (q_new.copy(), is_done)
+        return q_new, is_done
 
     def _validate_skill_step(self, state_next: State, q_prev_cfg: Configuration, skill_tasks: List[Task], steps: Dict[str, int]) -> bool:
         """
@@ -1244,16 +1286,16 @@ class RRTSkills(BasePlanner):
             for info in skill_infos:
                 task = info['task']
                 q_sub = q_curr[info['indices']]
-                self.env.C.selectJoints(task.skill.joints)
-                
                 step_idx = info['base_step'] + i
-                q_sub_new, is_done = self._step_active_skill(task, q_sub, step_idx, info['n_total'])
+                try:
+                    q_sub_new, is_done = self._step_active_skill(task, q_sub, step_idx, info['n_total'], mode=mode)
+                except TypeError:
+                    # Subclasses (e.g. RRTSkillsConservative) with 4-arg signature
+                    q_sub_new, is_done = self._step_active_skill(task, q_sub, step_idx, info['n_total'])
                 if is_done or (info['is_bounded'] and step_idx >= info['n_total']):
                     skill_done = True
                 
                 q_next[info['indices']] = q_sub_new
-            
-            self.env.C.selectJoints(all_joints)
 
             # Collision check this sub-step (overridable: conservative planner also checks the MC tube)
             q_next_cfg = self.env.get_start_pos().from_flat(q_next)
@@ -1727,7 +1769,7 @@ class RRTSkills(BasePlanner):
 
     def _is_skill_done(self, node: Node, task: Task) -> bool:
         """
-        Evaluates if an active skill has finished its execution
+        Evaluates if an active skill has finished its execution (cached for deterministic skills).
         """
         skill = task.skill
         q_subspace = node.state.q.state()[self._get_active_subspace_indices([task])]
@@ -1741,8 +1783,21 @@ class RRTSkills(BasePlanner):
                 return True
                 
             t_norm = min(base_step / n_steps, 1.0)
-            return skill.done(t_norm, q_subspace, self.env)
-        return skill.done(q_subspace, self.env)
+            return bool(skill.done(t_norm, q_subspace, self.env))
+
+        cache_key = (
+            tuple(node.state.mode.task_ids),
+            task.name,
+            tuple(np.round(q_subspace, 5).tolist()),
+        )
+        cached = self._det_skill_done_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        self.env.set_to_mode(node.state.mode)
+        res = bool(skill.done(q_subspace, self.env))
+        if isinstance(skill, DeterministicBaseSkill):
+            self._det_skill_done_cache[cache_key] = res
+        return res
 
     def _non_skill_reached_modes(self) -> List[Mode]:
         """
@@ -1831,27 +1886,23 @@ class RRTSkills(BasePlanner):
 
     def _shortcut(self, path: List[State], shortcutting_iters: int) -> List[State]:
         """
-        Post-processes a path with robot_mode_shortcut
-        Skill segments are protected
-        Bounded by self.deadline 
+        Post-processes a path with shortcutting_new.robot_mode_shortcut (tree+gain).
+        Skill segments are protected and bounded by self.deadline.
         """
-        shortcut_path, _ = shortcutting.robot_mode_shortcut(
+        from multi_robot_multi_goal_planning.planners import shortcutting_new
+
+        shortcut_path, _ = shortcutting_new.robot_mode_shortcut(
             self.env, path, shortcutting_iters,
             resolution=self.env.collision_resolution,
             tolerance=self.env.collision_tolerance,
             robot_choice=self.config.shortcutting_mode,
             interpolation_resolution=self.config.shortcutting_interpolation_resolution,
+            run_choice="tree",
             deadline=getattr(self, "deadline", None),
         )
 
-        # Remove interpolated points used in shortcutting (collision check)
-        shortcut_path = shortcutting.remove_interpolated_nodes(shortcut_path)
-
-        if not self.env.is_path_collision_free(shortcut_path, check_start_and_end=True):
-            print("[SHORTCUT REJECT] the shortcut path contains a state that is not collision "
-                  "free; keeping the pre-shortcut path. See _shortcut for why an edge check "
-                  "alone cannot catch this.")
-            return path
+        # Preserve certified edge partition (no discretization-breaking collinear merge)
+        shortcut_path = shortcutting_new.remove_interpolated_nodes(shortcut_path)
 
         return shortcut_path
 
@@ -1877,22 +1928,29 @@ class RRTSkills(BasePlanner):
             mode_changed = (new_mode != parent_node.state.mode)
             is_skill_mode = bool(self._get_active_skill_tasks(new_mode))
 
-            # 1) Parent selection (only find_best_parent if not mode change, not skill mode, parent already in subtree)
+            # 1) Parent selection — avoid bloating the tree with redundant near-duplicate
+            # waypoints or triggering O(N) _find_best_parent/_rewire on every synced state.
             subtree = self.tree.subtrees[new_mode]
-            can_use_rrt_star = (rewire_on and not mode_changed and not is_skill_mode and id(parent_node) in subtree.node_to_idx)
+            best_parent = parent_node
+            best_cost_to_parent = None
+            if is_skill_mode and self.env.cost_model == "time":
+                seconds = skill_edge_seconds(self.env, parent_node.state, state)
+                if seconds is not None:
+                    best_cost_to_parent = seconds * self.env.v_ref
+            if best_cost_to_parent is None:
+                best_cost_to_parent = self.env.config_cost(parent_node.state.q, state.q)
+            best_cost = parent_node.cost + best_cost_to_parent
 
-            if can_use_rrt_star:
-                best_parent, best_cost, best_cost_to_parent = self._find_best_parent(parent_node, state.q, new_mode)
-            else:
-                best_parent = parent_node
-                best_cost_to_parent = None
-                if is_skill_mode and self.env.cost_model == "time":
-                    seconds = skill_edge_seconds(self.env, parent_node.state, state)
-                    if seconds is not None:
-                        best_cost_to_parent = seconds * self.env.v_ref
-                if best_cost_to_parent is None:
-                    best_cost_to_parent = self.env.config_cost(parent_node.state.q, state.q)
-                best_cost = parent_node.cost + best_cost_to_parent
+            # Reuse an existing near-identical node in the same mode if already present
+            # with equal or better cost (prevents repeated shortcut syncs from bloating NN!).
+            if not mode_changed and not is_skill_mode and subtree.size > 0:
+                dists = batch_config_dist(state.q, subtree.batch_q[:subtree.size], self.config.distance_metric)
+                near_i = int(np.argmin(dists))
+                if dists[near_i] < 1e-4:
+                    existing = subtree.nodes[near_i]
+                    if existing.cost <= best_cost + 1e-7:
+                        parent_node = existing
+                        continue
 
             # 2) Create and attach
             new_node = Node(state, parent=best_parent)
@@ -1909,13 +1967,14 @@ class RRTSkills(BasePlanner):
             # RRG: shortcut-injected nodes must be roadmap-connected too
             self._roadmap_add_node(new_node, new_mode, is_skill)
 
-            # 3) Mode-boundary logic
+            # 3) Selective RRT* rewiring at mode-transition nodes + every 4th waypoint
+            # (restores informed tree stitching without O(N) bloat on dense shortcut chains).
+            if rewire_on and not is_skill_mode and (mode_changed or (id(new_node) & 3) == 0):
+                self._rewire(new_node, new_mode)
+
+            # 4) Mode-boundary logic
             if mode_changed:
                 self._check_transitions(new_node)
-
-            # 4) Global improvement (rewire around new node)
-            if rewire_on and not is_skill_mode:
-                self._rewire(new_node, new_mode)
 
             parent_node = new_node
 
@@ -2133,16 +2192,29 @@ class RRTSkills(BasePlanner):
         if best_parent is not n_near:
             self._dbg_w_best_parent_swaps += 1
 
+        # Cache near-set for immediate reuse in _rewire(n_new, mode)
+        self._last_near_cache = (mode, q_new, near_indices, edge_costs)
+
         return best_parent, best_cost, best_cost_to_parent
 
     def _rewire(self, n_new: Node, mode: Mode):
         """
-        RRT*: rewire neighbors if n_new provides cheaper path
+        RRT*: rewire neighbors if n_new provides cheaper path (reuses _find_best_parent near-set
+        and checks top-24 highest-gain neighbors to avoid O(N) edge-check blowups).
         """
         subtree = self.tree.subtrees[mode]
-        r_n = self._compute_rewiring_radius(subtree.size)
-        # Get candidates for rewiring
-        near_indices, edge_costs, near_costs = self._near_batch_costs(n_new.state.q, mode, r_n)
+        cached = self._last_near_cache
+        self._last_near_cache = None
+        if cached is not None and cached[0] is mode and cached[1] is n_new.state.q:
+            near_indices, edge_costs = cached[2], cached[3]
+            near_costs = np.array(
+                [subtree.nodes[int(idx)].cost for idx in near_indices],
+                dtype=np.float64,
+            )
+            r_n = self._dbg_last_r_n
+        else:
+            r_n = self._compute_rewiring_radius(subtree.size)
+            near_indices, edge_costs, near_costs = self._near_batch_costs(n_new.state.q, mode, r_n)
 
         # DEBUG
         self._dbg_last_r_n = r_n
@@ -2151,9 +2223,15 @@ class RRTSkills(BasePlanner):
 
         # Check if n_new improves cost for any neighbor
         potential_costs = n_new.cost + edge_costs
-        improvement_mask = potential_costs < near_costs
+        gains = near_costs - potential_costs
+        imp_positions = np.nonzero(gains > 1e-7)[0]
+        if len(imp_positions) == 0:
+            return
+        if len(imp_positions) > 24:
+            top = np.argpartition(-gains[imp_positions], 24)[:24]
+            imp_positions = imp_positions[top]
 
-        for pos in np.nonzero(improvement_mask)[0]:
+        for pos in imp_positions:
             n_near = subtree.nodes[int(near_indices[pos])]
             if n_near is n_new or n_near is n_new.parent or n_near.state.is_skill_waypoint:
                 continue

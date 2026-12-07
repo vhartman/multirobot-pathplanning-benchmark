@@ -48,21 +48,21 @@ class DeterministicBaseSkill(ABC):
     """
     env.C.selectJoints(all_joints)
     q_orig = env.C.getJointState()
-    env.C.selectJoints(task.skill.joints) # Restrict to subspace
     q = q_init.copy()
     trajectory = [q]
     times = [t0]
-    
-    for _ in range(max_steps):
-        q = self.step(q, env)
-        times.append(times[-1] + self.dt)
-        trajectory.append(q)
-        
-        if self.done(q, env):
-            break
-        
-    env.C.selectJoints(all_joints) # Restore full space
-    env.C.setJointState(q_orig)
+    try:
+      env.C.selectJoints(task.skill.joints) # Restrict to subspace
+      for _ in range(max_steps):
+          q = self.step(q, env)
+          times.append(times[-1] + self.dt)
+          trajectory.append(q)
+          
+          if self.done(q, env):
+              break
+    finally:
+      env.C.selectJoints(all_joints) # Restore full space
+      env.C.setJointState(q_orig)
     return SkillRolloutResult(
         trajectory=np.array(trajectory),
         times=np.array(times),
@@ -93,25 +93,32 @@ class StochasticBaseSkill(ABC):
     """
     env.C.selectJoints(all_joints)
     q_orig = env.C.getJointState()
-    env.C.selectJoints(task.skill.joints)
     q = q_init.copy()
     trajectory = [q]
     times = [t0]
-    
-    for _ in range(max_steps):
-        q = self.step(q, env)
-        times.append(times[-1] + self.dt)
-        trajectory.append(q)
-        
-        if self.done(q, env):
-            break
-            
-    env.C.selectJoints(all_joints)
-    env.C.setJointState(q_orig)
+    try:
+      env.C.selectJoints(task.skill.joints)
+      for _ in range(max_steps):
+          q = self.step(q, env)
+          times.append(times[-1] + self.dt)
+          trajectory.append(q)
+          
+          if self.done(q, env):
+              break
+    finally:
+      env.C.selectJoints(all_joints)
+      env.C.setJointState(q_orig)
     return SkillRolloutResult(
         trajectory=np.array(trajectory),
         times=np.array(times),
     )
+
+  def exact_branches(self, q_init, task, all_joints, env):
+    """Optional hook for discrete-outcome skills to enumerate exact (prob, trajectory) pairs.
+
+    Returns None by default so planners fall back to Monte Carlo rollouts.
+    """
+    return None
 
 # abstract class for deterministic timed skills.
 class BaseDeterministicTimedSkill(ABC):
@@ -134,23 +141,23 @@ class BaseDeterministicTimedSkill(ABC):
     """
     env.C.selectJoints(all_joints)
     q_orig = env.C.getJointState()
-    env.C.selectJoints(task.skill.joints) # Restrict to subspace
     n_steps = max(1, round(self.duration / self.dt))
     q = q_init.copy()
     trajectory = [q]
     times = [t0]
-
-    for i in range(n_steps):
-        t_norm = (i + 1) / n_steps
-        q = self.step(t_norm, q, env)
-        times.append(times[-1] + self.dt)
-        trajectory.append(q)
-        
-        if self.done(t_norm, q, env):
-            break
-    
-    env.C.selectJoints(all_joints) # Restore full space
-    env.C.setJointState(q_orig)
+    try:
+      env.C.selectJoints(task.skill.joints) # Restrict to subspace
+      for i in range(n_steps):
+          t_norm = (i + 1) / n_steps
+          q = self.step(t_norm, q, env)
+          times.append(times[-1] + self.dt)
+          trajectory.append(q)
+          
+          if self.done(t_norm, q, env):
+              break
+    finally:
+      env.C.selectJoints(all_joints) # Restore full space
+      env.C.setJointState(q_orig)
     return SkillRolloutResult(
         trajectory=np.array(trajectory),
         times=np.array(times),
@@ -181,28 +188,35 @@ class BaseStochasticTimedSkill(ABC):
     """
     env.C.selectJoints(all_joints)
     q_orig = env.C.getJointState()
-    env.C.selectJoints(task.skill.joints) 
     n_steps = max(1, round(self.duration / self.dt))
     q = q_init.copy()
     trajectory = [q]
     times = [t0]
-
-    for i in range(n_steps):
-        t_norm = (i + 1) / n_steps
-        q = self.step(t_norm, q, env)
-        times.append(times[-1] + self.dt)
-        trajectory.append(q)
-        
-        if self.done(t_norm, q, env):
-            break
-    
-    env.C.selectJoints(all_joints) 
-    env.C.setJointState(q_orig)
+    try:
+      env.C.selectJoints(task.skill.joints)
+      for i in range(n_steps):
+          t_norm = (i + 1) / n_steps
+          q = self.step(t_norm, q, env)
+          times.append(times[-1] + self.dt)
+          trajectory.append(q)
+          
+          if self.done(t_norm, q, env):
+              break
+    finally:
+      env.C.selectJoints(all_joints)
+      env.C.setJointState(q_orig)
     return SkillRolloutResult(
         trajectory=np.array(trajectory),
         times=np.array(times),
         is_deterministic=False
     )
+
+  def exact_branches(self, q_init, task, all_joints, env):
+    """Optional hook for discrete-outcome skills to enumerate exact (prob, trajectory) pairs.
+
+    Returns None by default so planners fall back to Monte Carlo rollouts.
+    """
+    return None
 class EEPositionGoalReaching(DeterministicBaseSkill):
   def __init__(self, joints, goal, ee_name, dt=0.1, ik_gain=1.0):
     super().__init__(joints, dt=dt)
@@ -227,12 +241,8 @@ class EEPositionGoalReaching(DeterministicBaseSkill):
 
   def done(self, q, env):
     env.C.setJointState(q, self.joints)
-    [err, jac] = env.C.eval(robotic.FS.position, [self.ee_name], 1, self.goal_position)
-    
-    if np.linalg.norm(err) < 1e-3:
-      return True
-
-    return False
+    err = env.C.getFrame(self.ee_name).getPosition() - self.goal_position
+    return bool(np.linalg.norm(err) < 1e-3)
 
 # simple pid controller
 class EEPoseGoalReaching(DeterministicBaseSkill):
@@ -266,34 +276,31 @@ class EEPoseGoalReaching(DeterministicBaseSkill):
       if current_speed > self.max_step:
           q_dot = (q_dot / current_speed) * self.max_step
 
-    # integrate to get next pos
+    # integrate to get next pos and clamp strictly inside env joint limits
     q_new = q - self.ik_gain * q_dot
-
-    # print(env.C.getFrame(self.ee_name).getPose())
-    # print(self.goal_pose)
-
-    # print(err)
-
-    # env.C.setJointState(q_new, self.joints)
-    # env.C.view(True)
+    if hasattr(env, "limits") and hasattr(env, "get_joint_names"):
+      idx = getattr(self, "_limit_idx", None)
+      if idx is None or getattr(self, "_limit_env_id", None) != id(env):
+        all_names = env.get_joint_names()
+        name_to_i = {n: i for i, n in enumerate(all_names)}
+        if all(j in name_to_i for j in self.joints):
+          idx = np.asarray([name_to_i[j] for j in self.joints], dtype=np.int64)
+        else:
+          idx = False
+        self._limit_idx = idx
+        self._limit_env_id = id(env)
+      if idx is not False:
+        q_new = np.clip(q_new, env.limits[0, idx], env.limits[1, idx])
 
     return q_new
 
   def done(self, q, env):
-    # get jacobian
     env.C.setJointState(q, self.joints)
-
     ee_pose = env.C.getFrame(self.ee_name).getPose()
-    mod_goal_pose = self.goal_pose * 1.
+    mod_goal_pose = self.goal_pose * 1.0
     if np.dot(ee_pose[3:], self.goal_pose[3:]) < 0:
       mod_goal_pose[3:] = -mod_goal_pose[3:]
-
-    [err, jac] = env.C.eval(robotic.FS.pose, [self.ee_name], 1, mod_goal_pose)
-
-    if np.linalg.norm(err) < 1e-3:
-      return True
-
-    return False
+    return bool(np.linalg.norm(ee_pose - mod_goal_pose) < 1e-3)
 
 # Should probably do this for all the other pose reaching things as well
 # This can for example be used for a handover
@@ -561,22 +568,29 @@ class DualRobotGrasping(BaseDeterministicTimedSkill):
     # env.C.view(False)
     # time.sleep(0.1)
 
-    # TODO (version 2) with joint IK for all EEs simulatneously
+    # Hoist desired EE poses out of the IK loop and align quaternion double-cover!
+    desired_ee_poses = [
+        compute_end_effector_pose(desired_pose, self.transformation[i])
+        for i in range(len(self.ee_names))
+    ]
     for j in range(self.max_num_ik_iters):
       env.C.setJointState(q_new, self.joints)
       errs, jacs = [], []
 
       for i in range(len(self.ee_names)):
-        desired_ee_pose = compute_end_effector_pose(desired_pose, self.transformation[i])
-        [err, jac] = env.C.eval(robotic.FS.pose, [self.ee_names[i]], 1, desired_ee_pose)
+        ee_pose = env.C.getFrame(self.ee_names[i]).getPose()
+        tgt = desired_ee_poses[i]
+        if np.dot(ee_pose[3:], tgt[3:]) < 0:
+          tgt = tgt.copy()
+          tgt[3:] = -tgt[3:]
+        [err, jac] = env.C.eval(robotic.FS.pose, [self.ee_names[i]], 1, tgt)
         errs.append(err)
         jacs.append(jac)
 
       err = np.concatenate(errs)
-      jac = np.vstack(jacs)
-
       if np.linalg.norm(err) < 1e-3:
         break
+      jac = np.vstack(jacs)
 
       q_dot = np.linalg.pinv(jac) @ err
       q_new = q_new - self.ik_gain * q_dot
@@ -658,20 +672,12 @@ class ModelBasedInsertion(DeterministicBaseSkill):
     return q_new
 
   def done(self, q, env):
-    # get jacobian
     env.C.setJointState(q, self.joints)
-    
     ee_pose = env.C.getFrame(self.ee_name).getPose()
-    mod_goal_pose = self.goal_pose * 1.
+    mod_goal_pose = self.goal_pose * 1.0
     if np.dot(ee_pose[3:], self.goal_pose[3:]) < 0:
       mod_goal_pose[3:] = -mod_goal_pose[3:]
-
-    [err, jac] = env.C.eval(robotic.FS.pose, [self.ee_name], 1, mod_goal_pose)
-
-    if np.linalg.norm(err) < 1e-3:
-      return True
-
-    return False
+    return bool(np.linalg.norm(ee_pose - mod_goal_pose) < 1e-3)
 
 class Insertion(StochasticBaseSkill):
   def __init__(self, joints, dt=0.1):
@@ -847,6 +853,20 @@ class VariableDurationTimedSkill(BaseStochasticTimedSkill):
     self.duration = self.duration_max  # restore default
     return result
 
+  def exact_branches(self, q_init, task, all_joints, env):
+    if not self.is_deterministic or self.distribution != "bimodal":
+      return None
+    orig = self.duration
+    out = []
+    try:
+      for dur in (float(self.duration_min), float(self.duration_max)):
+        self.duration = dur
+        res = super().rollout(q_init, task, all_joints, env, t0=0.0)
+        out.append((0.5, np.asarray(res.trajectory, dtype=np.float64)))
+    finally:
+      self.duration = orig
+    return out
+
 class VariableDurationEESkill(BaseStochasticTimedSkill):
   """
   Similar to VariableDurationTimedSkill, but interpolates in Euclidean space (using EEPoseGoalReaching)
@@ -901,6 +921,20 @@ class VariableDurationEESkill(BaseStochasticTimedSkill):
     result.branch_idx = branch
     self.duration = self.duration_max
     return result
+
+  def exact_branches(self, q_init, task, all_joints, env):
+    if not self.is_deterministic or self.distribution != "bimodal":
+      return None
+    orig = self.duration
+    out = []
+    try:
+      for dur in (float(self.duration_min), float(self.duration_max)):
+        self.duration = dur
+        res = super().rollout(q_init, task, all_joints, env, t0=0.0)
+        out.append((0.5, np.asarray(res.trajectory, dtype=np.float64)))
+    finally:
+      self.duration = orig
+    return out
 
 class DummyStochasticUntimedSkill(StochasticBaseSkill):
   """
@@ -1198,3 +1232,19 @@ class StochasticEEGraspSkill(BaseStochasticTimedSkill):
         result.branch_idx = self.branch_idx
         self.branch_idx = 0
         return result
+
+    def exact_branches(self, q_init, task, all_joints, env):
+        out = []
+        orig_idx = self.branch_idx
+        try:
+            for idx, prob in enumerate(self.outcome_probs):
+                if prob <= 0.0:
+                    continue
+                self.branch_idx = idx
+                self._reached_standoff = False
+                res = super().rollout(q_init, task, all_joints, env, t0=0.0)
+                out.append((float(prob), np.asarray(res.trajectory, dtype=np.float64)))
+        finally:
+            self.branch_idx = orig_idx
+            self._reached_standoff = False
+        return out

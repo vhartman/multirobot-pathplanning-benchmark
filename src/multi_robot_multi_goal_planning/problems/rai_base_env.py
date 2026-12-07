@@ -477,6 +477,116 @@ class rai_env(BaseProblem):
         # self.C.view_close()
         self.C.view(blocking)
 
+    def set_collision_backend(self, backend: str = "rai", *, sharp_boxes: bool = False):
+        """Select 'rai' or 'comotion' for collision queries while keeping RAI for FK/skills."""
+        if backend == "rai":
+            self._collision_checker = None
+        elif backend == "comotion":
+            from .comotion_bridge import CoMotionScene, export_rai_scene
+
+            # Do NOT mutate C_base/C with ry.ST.box (RAI's libccd MPR has a bug on
+            # box-vs-box overlaps that inflates 1mm grazes to ~90mm). CoMotion's own
+            # export handles sharp_boxes cleanly without touching RAI's ssBox geometry.
+            self._collision_checker = CoMotionScene(
+                export_rai_scene(self, sharp_boxes=sharp_boxes)
+            )
+        else:
+            raise ValueError(f"Unsupported collision backend: {backend}")
+        return getattr(self, "_collision_checker", None)
+
+    def batch_is_collision_free(
+        self,
+        qs,
+        mode: Optional[Mode],
+        collision_tolerance: Optional[float] = None,
+        *,
+        robots=None,
+    ) -> NDArray:
+        checker = getattr(self, "_collision_checker", None)
+        if checker is not None and hasattr(checker, "batch_valid"):
+            return checker.batch_valid(qs, mode, collision_tolerance, robots=robots)
+        if isinstance(qs, np.ndarray):
+            if robots is not None:
+                return np.array(
+                    [
+                        self.is_collision_free_for_robot(
+                            robots, q, mode, collision_tolerance, set_mode=(i == 0)
+                        )
+                        for i, q in enumerate(qs)
+                    ],
+                    dtype=bool,
+                )
+            return np.array(
+                [
+                    self.is_collision_free_np(
+                        q, mode, collision_tolerance, set_mode=(i == 0)
+                    )
+                    for i, q in enumerate(qs)
+                ],
+                dtype=bool,
+            )
+        return np.array(
+            [self.is_collision_free(q, mode, collision_tolerance) for q in qs],
+            dtype=bool,
+        )
+
+    def batch_is_edge_collision_free(
+        self,
+        edges,
+        *,
+        include_endpoints: bool = False,
+        resolution: float | None = None,
+        tolerance: float | None = None,
+    ) -> NDArray:
+        if not edges:
+            return np.empty(0, dtype=bool)
+        resolution = self.collision_resolution if resolution is None else resolution
+        checker = getattr(self, "_collision_checker", None)
+        if checker is not None and hasattr(checker, "batch_edge_valid"):
+            free = np.empty(len(edges), dtype=bool)
+            dim = checker._dim
+            begin = 0
+            while begin < len(edges):
+                mode = edges[begin][2]
+                end = begin + 1
+                while end < len(edges) and edges[end][2] is mode:
+                    end += 1
+                count = end - begin
+                starts = np.empty((count, dim), dtype=np.float64)
+                ends = np.empty((count, dim), dtype=np.float64)
+                counts = np.empty(count, dtype=np.int32)
+                for k, (a_cfg, b_cfg, _) in enumerate(edges[begin:end]):
+                    a = a_cfg.state() if hasattr(a_cfg, "state") else np.asarray(a_cfg, dtype=np.float64)
+                    b = b_cfg.state() if hasattr(b_cfg, "state") else np.asarray(b_cfg, dtype=np.float64)
+                    starts[k] = a
+                    ends[k] = b
+                    n = int(np.ceil(np.max(np.abs(b - a)) / resolution)) + 1
+                    counts[k] = max(3, n)
+                free[begin:end] = checker.batch_edge_valid(
+                    starts,
+                    ends,
+                    mode,
+                    counts,
+                    include_endpoints=include_endpoints,
+                    tolerance=tolerance,
+                )
+                begin = end
+            return free
+        return np.array(
+            [
+                self.is_edge_collision_free(
+                    a,
+                    b,
+                    m,
+                    resolution=resolution,
+                    tolerance=tolerance,
+                    include_endpoints=include_endpoints,
+                )
+                for a, b, m in edges
+            ],
+            dtype=bool,
+        )
+
     # Environment functions: collision checking
     # @filter_output(hide_pair_collision)
     # @silence_function
@@ -487,6 +597,10 @@ class rai_env(BaseProblem):
         m: Optional[Mode],
         collision_tolerance: Optional[float] = None,
     ) -> bool:
+        checker = getattr(self, "_collision_checker", None)
+        if checker is not None:
+            return checker.valid(q, m, collision_tolerance)
+
         if collision_tolerance is None:
             collision_tolerance = self.collision_tolerance
 
@@ -525,6 +639,10 @@ class rai_env(BaseProblem):
         collision_tolerance: Optional[float] = None,
         set_mode: bool = True,
     ) -> bool:
+        checker = getattr(self, "_collision_checker", None)
+        if checker is not None:
+            return checker.valid(q, m, collision_tolerance, set_mode=set_mode)
+
         if collision_tolerance is None:
             collision_tolerance = self.collision_tolerance
 
@@ -563,6 +681,12 @@ class rai_env(BaseProblem):
         collision_tolerance: float | None = None,
         set_mode: bool = True,
     ) -> bool:
+        checker = getattr(self, "_collision_checker", None)
+        if checker is not None:
+            return checker.valid(
+                q, m, collision_tolerance, set_mode=set_mode, robots=r
+            )
+
         if collision_tolerance is None:
             collision_tolerance = self.collision_tolerance
 
@@ -690,6 +814,19 @@ class rai_env(BaseProblem):
             N_max = N
 
         N_max = min(N, N_max)
+
+        checker = getattr(self, "_collision_checker", None)
+        if checker is not None and hasattr(checker, "edge_valid"):
+            return checker.edge_valid(
+                q1.state(),
+                q2.state(),
+                m,
+                N,
+                N_start,
+                N_max,
+                include_endpoints,
+                tolerance,
+            )
 
         # for a distance < resolution * 2, we do not do collision checking
         # if N == 0:

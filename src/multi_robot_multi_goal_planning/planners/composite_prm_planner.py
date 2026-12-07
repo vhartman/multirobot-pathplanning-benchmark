@@ -554,26 +554,31 @@ class CompositePRM(BasePlanner):
             for _ in range(M - 1):
                 pool.append(self._sample_random_inactive_q(active_task))
  
-        # 2. Test all (pool x step) combinations
+        # 2. Batch-validate all (N * len(pool)) combinations in one SIMD call
         N = len(skill_traj)
-        batch_states = []
- 
+        M_pool = len(pool)
+        all_qs = np.empty((N * M_pool, len(q_entry)), dtype=np.float64)
+        idx = 0
         for k in range(N):
-            step_valid = []
             for inactive_q in pool:
-                full_q = self._compose_config_from_parts(skill_traj[k], inactive_q, active_task)
-                
-                # Collision check of active/inactive combination
-                q_check = self.env.start_pos.from_flat(full_q)
-                if self.env.is_collision_free(q_check, mode):
-                    step_valid.append(State(q_check, mode, is_skill_waypoint=True))
- 
-            if not step_valid: # Roadmap needs at least one config at every stepk to be valid
+                all_qs[idx] = self._compose_config_from_parts(skill_traj[k], inactive_q, active_task)
+                idx += 1
+        if hasattr(self.env, "batch_is_collision_free"):
+            ok = self.env.batch_is_collision_free(all_qs, mode)
+        else:
+            ok = np.asarray([self.env.is_collision_free_np(q, mode) for q in all_qs], dtype=bool)
+        ok_mat = ok.reshape(N, M_pool)
+        batch_states = []
+        for k in range(N):
+            step_valid = [
+                State(self.env.start_pos.from_flat(all_qs[k * M_pool + j]), mode, is_skill_waypoint=True)
+                for j in range(M_pool)
+                if ok_mat[k, j]
+            ]
+            if not step_valid:
                 print(f"[ROADMAP] Mode {mode.id} step {k}/{N}: 0 valid configs -> aborting")
                 return None
- 
             batch_states.append(step_valid)
- 
         return batch_states
 
     def _build_incremental_batch(self, mode, active_task):
