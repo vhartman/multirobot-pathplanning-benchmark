@@ -152,10 +152,13 @@ def robot_mode_shortcut(
     max_iter: int = 1000,
     resolution=0.001,
     tolerance=0.01,
-    robot_choice = "round_robin",
-    interpolation_resolution: float=0.5,
+    robot_choice="round_robin",
+    interpolation_resolution: float = 0.5,
     max_attempts: Optional[int] = None,
-    run_choice: str = "gain"
+    run_choice: str = "gain",
+    deadline: Optional[float] = None,
+    state_validator=None,
+    verbose: bool = False,
 ):
     """
     Shortcutting the composite path one robot at a time, but allowing shortcutting over the modes as well if the
@@ -194,8 +197,9 @@ def robot_mode_shortcut(
     # collision checked, while joining collinear edges changes the collision
     # checker's discretization and can turn a certified path into an invalid one.
     new_path = interpolate_path(path, interpolation_resolution)
-    
-    costs = [path_cost(new_path, env.batch_config_cost)]
+
+    cur_total_cost = path_cost(new_path, env.batch_config_cost, env=env)
+    costs = [cur_total_cost]
     times = [0.0]
 
     # for p in new_path:
@@ -254,6 +258,8 @@ def robot_mode_shortcut(
     while True:
         iter += 1
         if cnt >= max_iter or iter >= max_attempts:
+            break
+        if deadline is not None and (iter & 15) == 0 and time.time() >= deadline:
             break
 
         # robots_to_shortcut = [r for r in range(len(env.robots))]
@@ -394,71 +400,121 @@ def robot_mode_shortcut(
                 )
             )
 
-        # check if the shortcut improves cost
-        if path_cost(path_element, env.batch_config_cost) >= path_cost(
-            new_path[i : j + 1], env.batch_config_cost
-        ):
-            # print(f"{cnt} does not improve cost")
+        # Lexicographic cost gate:
+        # 1) Never worsen composite cost (e.g. max-makespan).
+        # 2) If composite cost ties (dominated by another robot under max-reduction),
+        #    accept if the shortcutted robot's own path length strictly shrinks (unlocks
+        #    downstream makespan cuts without wasting CCs on already-straight runs).
+        seg_old_cost = path_cost(new_path[i : j + 1], env.batch_config_cost, env=env)
+        seg_new_cost = path_cost(path_element, env.batch_config_cost, env=env)
+        if seg_new_cost > seg_old_cost + 1e-8:
             continue
+        if seg_new_cost >= seg_old_cost - 1e-8:
+            r_old = 0.0
+            r_new = 0.0
+            for r in robots_to_shortcut:
+                r_old += sum(
+                    float(np.linalg.norm(new_path[i + k + 1].q[r] - new_path[i + k].q[r]))
+                    for k in range(j - i)
+                )
+                r_new += sum(
+                    float(np.linalg.norm(path_element[k + 1].q[r] - path_element[k].q[r]))
+                    for k in range(j - i)
+                )
+            if r_new >= r_old - 1e-4:
+                continue
 
         assert np.linalg.norm(path_element[0].q.state() - q0.state()) < 1e-6
         assert np.linalg.norm(path_element[-1].q.state() - q1.state()) < 1e-6
 
         cnt += 1
 
-        # TODO: is path colision free makes this horrible, since the edges are the interpolated nodes
-        # Therefore, many edges have length 2. Possibly remove interpolated things here before checking?
-        # needs to be fixed.
-        #
-        # "tree" observes the failing edge endpoint during the check (no extra collision
-        # queries) so a colliding interval can split at the FIRST failing edge instead of
-        # being discarded whole.
-        fail_q = [None]
-        if from_tree:
-            original_edge_check = env.is_edge_collision_free
-            original_config_check = env.is_collision_free
-
-            def _edge_observe(q_a, *args, **kwargs):
-                result = original_edge_check(q_a, *args, **kwargs)
-                if not result:
-                    fail_q[0] = q_a
-                return result
-
-            def _config_observe(q, *args, **kwargs):
-                result = original_config_check(q, *args, **kwargs)
-                if not result:
-                    fail_q[0] = q
-                return result
-
-            env.is_edge_collision_free = _edge_observe
-            env.is_collision_free = _config_observe
-        try:
-            free = env.is_path_collision_free(
-                path_element, resolution=resolution, tolerance=tolerance, check_start_and_end=False
-            )
-        finally:
-            if from_tree:
-                env.is_edge_collision_free = original_edge_check
-                env.is_collision_free = original_config_check
-
         fail_k = None
-        if not free and fail_q[0] is not None:
-            for k in range(j - i + 1):
-                if path_element[k].q is fail_q[0]:
-                    fail_k = i + k
+        use_batch_cm = (
+            state_validator is None
+            and getattr(env, "_collision_checker", None) is not None
+            and hasattr(env, "batch_is_edge_collision_free")
+        )
+        if use_batch_cm:
+            # Fast vectorized CoMotion validation: check interior states + consecutive edges!
+            free = True
+            # 1) Interior states grouped by mode
+            by_mode_idx = {}
+            for k in range(1, len(path_element) - 1):
+                st = path_element[k]
+                by_mode_idx.setdefault(st.mode, []).append(k)
+            for m_k, idxs in by_mode_idx.items():
+                qs_m = np.asarray([path_element[k].q.state() for k in idxs], dtype=np.float64)
+                ok_s = env.batch_is_collision_free(qs_m, m_k, tolerance)
+                if not np.all(ok_s):
+                    bad_pos = int(np.flatnonzero(~ok_s)[0])
+                    fail_k = i + idxs[bad_pos]
+                    free = False
                     break
+            # 2) Same-mode consecutive edges in one SIMD call
+            if free:
+                edge_list = []
+                edge_ks = []
+                for k in range(len(path_element) - 1):
+                    if path_element[k].mode == path_element[k + 1].mode:
+                        edge_list.append((path_element[k].q, path_element[k + 1].q, path_element[k].mode))
+                        edge_ks.append(k)
+                if edge_list:
+                    ok_e = env.batch_is_edge_collision_free(
+                        edge_list, include_endpoints=False, resolution=resolution, tolerance=tolerance
+                    )
+                    if not np.all(ok_e):
+                        bad_e = int(np.flatnonzero(~ok_e)[0])
+                        fail_k = i + edge_ks[bad_e]
+                        free = False
+        else:
+            fail_q = [None]
+            if from_tree:
+                original_edge_check = env.is_edge_collision_free
+                original_config_check = env.is_collision_free
+
+                def _edge_observe(q_a, *args, **kwargs):
+                    result = original_edge_check(q_a, *args, **kwargs)
+                    if not result:
+                        fail_q[0] = q_a
+                    return result
+
+                def _config_observe(q, *args, **kwargs):
+                    result = original_config_check(q, *args, **kwargs)
+                    if not result:
+                        fail_q[0] = q
+                    return result
+
+                env.is_edge_collision_free = _edge_observe
+                env.is_collision_free = _config_observe
+            try:
+                free = env.is_path_collision_free(
+                    path_element, resolution=resolution, tolerance=tolerance, check_start_and_end=False
+                )
+                if free and state_validator is not None:
+                    for k in range(1, len(path_element) - 1):
+                        if not state_validator(path_element[k]):
+                            free = False
+                            fail_k = i + k
+                            break
+            finally:
+                if from_tree:
+                    env.is_edge_collision_free = original_edge_check
+                    env.is_collision_free = original_config_check
+
+            if not free and fail_k is None and fail_q[0] is not None:
+                for k in range(j - i + 1):
+                    if path_element[k].q is fail_q[0]:
+                        fail_k = i + k
+                        break
 
         if free:
             for k in range(j - i + 1):
                 new_path[i + k].q = path_element[k].q
-
-                # if not np.array_equal(new_path[i+k].mode, path_element[k].mode):
-                # print('fucked up')
+            cur_total_cost += seg_new_cost - seg_old_cost
 
             if gains is not None and not from_tree:
                 runs_acc[sel_r][sel_run] += 1
-                # the composite cost takes a max over the robots, so an accepted shortcut on one
-                # robot changes the remaining gain of EVERY run that overlaps it
                 for rr in range(len(env.robots)):
                     for k, (lo_k, hi_k) in enumerate(runs[rr]):
                         if lo_k < j and i < hi_k:
@@ -466,32 +522,26 @@ def robot_mode_shortcut(
                                 0.0, full_run_gain(env, new_path, rr, lo_k, hi_k)
                             )
         elif from_tree:
-            # split the colliding interval at the located failing edge; both sides remain
-            # eligible because the observed collision lies between them. Without a located
-            # edge the interval is dropped -- no midpoint refinement.
             tr, ti, tj = tree_last
             if fail_k is not None and ti < fail_k < tj:
                 for lo, hi in ((ti, fail_k), (fail_k, tj)):
                     if hi - lo >= 2:
                         heapq.heappush(tree_heap, (-(hi - lo), random.random(), tree_serial, tr, lo, hi))
                         tree_serial += 1
-        # else:
-        #     print("in colllision")
-        # env.show(True)
 
-        # print(i, j, len(path_element))
-
-        current_time = time.time()
-        times.append(current_time - start_time)
-        costs.append(path_cost(new_path, env.batch_config_cost))
+        if free:
+            current_time = time.time()
+            times.append(current_time - start_time)
+            costs.append(cur_total_cost)
 
     assert new_path[-1].mode == path[-1].mode
     assert np.linalg.norm(new_path[-1].q.state() - path[-1].q.state()) < 1e-6
     assert np.linalg.norm(new_path[0].q.state() - path[0].q.state()) < 1e-6
 
-    print("original cost:", path_cost(path, env.batch_config_cost))
-    print("Attempted shortcuts", cnt)
-    print("new cost:", path_cost(new_path, env.batch_config_cost))
+    if verbose:
+        print("original cost:", path_cost(path, env.batch_config_cost, env=env))
+        print("Attempted shortcuts", cnt)
+        print("new cost:", path_cost(new_path, env.batch_config_cost, env=env))
 
     return new_path, [costs, times]
 
